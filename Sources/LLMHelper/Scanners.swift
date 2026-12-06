@@ -42,6 +42,14 @@ final class FileTailer {
         offsets[path] = off
     }
 
+    func setOffset(_ path: String, _ offset: UInt64) {
+        offsets[path] = offset
+    }
+
+    func offset(for path: String) -> UInt64 {
+        offsets[path] ?? 0
+    }
+
     /// Fichiers .jsonl récursifs, les plus récents d'abord. Ignore les fichiers non suivis plus vieux que `maxAgeDays`.
     func files(in roots: [String], maxAgeDays: Int = 40) -> [String] {
         let fm = FileManager.default
@@ -67,6 +75,7 @@ final class FileTailer {
 final class ClaudeScanner {
     private let tailer = FileTailer()
     private let needle = Data("\"usage\"".utf8)
+    private var seeded: Set<String> = []
 
     func scan(emit: ([UsageEvent]) -> Void) {
         let roots = [
@@ -75,7 +84,21 @@ final class ClaudeScanner {
             "~/Library/Application Support/Claude/local-agent-mode-sessions",
             "~/Library/Application Support/Claude/claude-code-sessions",
         ]
+        let fm = FileManager.default
         for path in tailer.files(in: roots) {
+            let attrs = try? fm.attributesOfItem(atPath: path)
+            let mtime = attrs?[.modificationDate] as? Date
+            let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+
+            if !seeded.contains(path), let mtime,
+               let cached = ScanCache.shared.lookup(path: path, mtime: mtime, size: size) {
+                seeded.insert(path)
+                tailer.setOffset(path, UInt64(size))
+                if !cached.isEmpty { emit(cached) }
+                continue
+            }
+
+            let wasFromStart = tailer.offset(for: path) == 0
             var events: [UsageEvent] = []
             tailer.readNewLines(path) { line in
                 guard line.range(of: needle) != nil,
@@ -95,6 +118,10 @@ final class ClaudeScanner {
                     input: int(usage["input_tokens"]), output: int(usage["output_tokens"]),
                     cacheRead: int(usage["cache_read_input_tokens"]),
                     cacheWrite: max(cwTotal - cw1h, 0), cacheWrite1h: cw1h))
+            }
+            seeded.insert(path)
+            if wasFromStart, let mtime {
+                ScanCache.shared.store(path: path, mtime: mtime, size: size, events: events)
             }
             if !events.isEmpty { emit(events) }
         }
@@ -237,6 +264,104 @@ final class GeminiScanner {
                 visit(o)
             }
             if !events.isEmpty { emit(events) }
+        }
+    }
+}
+
+// MARK: - Autres outils locaux (OpenCode, Cline / Roo Code)
+
+final class ExtraToolsScanner {
+    private var seen: [String: (Date, Int)] = [:]
+
+    private static func providerFor(model: String, hint: String = "") -> Provider {
+        let s = (hint + " " + model).lowercased()
+        if s.contains("claude") || s.contains("anthropic") { return .claude }
+        if s.contains("gemini") || s.contains("google") { return .gemini }
+        if s.contains("mistral") || s.contains("codestral") || s.contains("magistral") { return .mistral }
+        return .openai
+    }
+
+    func scan(maxAgeDays: Int = 40, emit: ([UsageEvent]) -> Void) {
+        let cutoff = Date().addingTimeInterval(-Double(maxAgeDays) * 86400)
+        scanOpenCode(cutoff: cutoff, emit: emit)
+        scanCline(cutoff: cutoff, emit: emit)
+    }
+
+    private func scanOpenCode(cutoff: Date, emit: ([UsageEvent]) -> Void) {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: ("~/.local/share/opencode/storage/message" as NSString).expandingTildeInPath)
+        guard fm.fileExists(atPath: root.path),
+              let en = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
+        var batch: [UsageEvent] = []
+        for case let f as URL in en where f.pathExtension == "json" {
+            let v = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let mdate = v?.contentModificationDate ?? .distantPast
+            if mdate < cutoff && seen[f.path] == nil { continue }
+            let sig = (mdate, v?.fileSize ?? 0)
+            if let s = seen[f.path], s == sig { continue }
+            seen[f.path] = sig
+            guard let data = try? Data(contentsOf: f),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let tok = obj["tokens"] as? [String: Any],
+                  let id = obj["id"] as? String else { continue }
+            let inp = int(tok["input"]), out = int(tok["output"])
+            let cache = tok["cache"] as? [String: Any]
+            let cr = int(cache?["read"]), cw = int(cache?["write"])
+            guard inp + out + cr + cw > 0 else { continue }
+            let model = (obj["modelID"] as? String) ?? "unknown"
+            let hint = (obj["providerID"] as? String) ?? ""
+            let tsMs = ((obj["time"] as? [String: Any])?["created"] as? NSNumber)?.doubleValue
+            let ts = tsMs.map { Date(timeIntervalSince1970: $0 > 1e12 ? $0 / 1000 : $0) } ?? mdate
+            batch.append(UsageEvent(
+                key: "oc:\(id)", ts: ts, provider: Self.providerFor(model: model, hint: hint),
+                source: .cli, model: model, input: inp, output: out,
+                cacheRead: cr, cacheWrite: cw, cacheWrite1h: 0))
+        }
+        if !batch.isEmpty { emit(batch) }
+    }
+
+    private func scanCline(cutoff: Date, emit: ([UsageEvent]) -> Void) {
+        let fm = FileManager.default
+        let roots = [
+            "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
+            "~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            "~/Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev/tasks",
+        ]
+        for r in roots {
+            let root = URL(fileURLWithPath: (r as NSString).expandingTildeInPath)
+            guard fm.fileExists(atPath: root.path),
+                  let tasks = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            for taskDir in tasks {
+                let uiFile = taskDir.appendingPathComponent("ui_messages.json")
+                guard let v = try? uiFile.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else { continue }
+                let mdate = v.contentModificationDate ?? .distantPast
+                if mdate < cutoff && seen[uiFile.path] == nil { continue }
+                let sig = (mdate, v.fileSize ?? 0)
+                if let s = seen[uiFile.path], s == sig { continue }
+                seen[uiFile.path] = sig
+                guard let data = try? Data(contentsOf: uiFile),
+                      let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { continue }
+                var batch: [UsageEvent] = []
+                let tid = taskDir.lastPathComponent
+                for (i, item) in arr.enumerated() where (item["say"] as? String) == "api_req_started" {
+                    guard let textStr = item["text"] as? String,
+                          let td = textStr.data(using: .utf8),
+                          let info = (try? JSONSerialization.jsonObject(with: td)) as? [String: Any] else { continue }
+                    let inp = int(info["tokensIn"]), out = int(info["tokensOut"])
+                    let cr = int(info["cacheReads"]), cw = int(info["cacheWrites"])
+                    let cost = (info["cost"] as? NSNumber)?.doubleValue
+                    guard inp + out + cr + cw > 0 || (cost ?? 0) > 0 else { continue }
+                    let tsMs = (item["ts"] as? NSNumber)?.doubleValue
+                    let ts = tsMs.map { Date(timeIntervalSince1970: $0 > 1e12 ? $0 / 1000 : $0) } ?? mdate
+                    let model = (info["model"] as? String) ?? "claude-sonnet-5-5"
+                    batch.append(UsageEvent(
+                        key: "cl:\(tid):\(i)", ts: ts, provider: Self.providerFor(model: model),
+                        source: .ide, model: model, input: inp, output: out,
+                        cacheRead: cr, cacheWrite: cw, cacheWrite1h: 0,
+                        inferredCost: (inp + out + cr + cw == 0) ? cost : nil))
+                }
+                if !batch.isEmpty { emit(batch) }
+            }
         }
     }
 }

@@ -73,6 +73,7 @@ final class UsageStore: ObservableObject {
         limits[provider] = new
         saveLimits()
         lastUpdate = Date()
+        QuotaNotifier.shared.observe(provider: provider, limits: new)
         if !isScanning {
             calibrateAndInfer(provider, new)
         }

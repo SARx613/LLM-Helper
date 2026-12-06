@@ -9,6 +9,8 @@ final class AppActions: ObservableObject {
     var openDataFolder: () -> Void = {}
     var toggleLaunchAtLogin: () -> Void = {}
     var isLaunchAtLogin: () -> Bool = { false }
+    var toggleNotifications: () -> Void = {}
+    var isNotificationsEnabled: () -> Bool = { true }
     var refresh: () -> Void = {}
     var checkUpdates: () -> Void = {}
     var quit: () -> Void = {}
@@ -96,6 +98,7 @@ struct PopoverView: View {
                 Button("Vérifier les mises à jour (v\(updater.currentVersion))") { actions.checkUpdates() }
                 Divider()
                 Button(actions.isLaunchAtLogin() ? "✓ Lancer au démarrage" : "Lancer au démarrage") { actions.toggleLaunchAtLogin() }
+                Button(actions.isNotificationsEnabled() ? "✓ Alertes de quota" : "Alertes de quota") { actions.toggleNotifications() }
                 Button("Extension navigateur…") { actions.installExtension() }
                 Button("Ouvrir le dossier de données") { actions.openDataFolder() }
                 Divider()
@@ -554,6 +557,7 @@ struct AwakeCard: View {
     @EnvironmentObject var awake: AwakeManager
     @AppStorage("awake.selectedMode") private var selectedRaw = AwakeMode.caffeine.rawValue
     @AppStorage("awake.customMinutes") private var customMinutes = 90
+    @State private var isExpanded = false
     @State private var showCustom = false
 
     private var selected: AwakeMode { AwakeMode(rawValue: selectedRaw) ?? .caffeine }
@@ -563,14 +567,36 @@ struct AwakeCard: View {
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Éveil", systemImage: "moon.zzz.fill").font(.system(.subheadline, weight: .semibold))
-                Spacer()
-                statusPill
+        VStack(alignment: .leading, spacing: isExpanded ? 12 : 8) {
+            Button {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Éveil", systemImage: "moon.zzz.fill")
+                        .font(.system(.subheadline, weight: .semibold))
+                    Spacer()
+                    if awake.isActive && !isExpanded {
+                        compactActivePill
+                    } else {
+                        statusPill
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            if awake.isActive { activeView } else { pickerView }
+            if isExpanded {
+                Group {
+                    if awake.isActive { activeView } else { pickerView }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
             if awake.externalLidActive {
                 HStack(spacing: 8) {
@@ -586,8 +612,26 @@ struct AwakeCard: View {
                 Text(err).font(.system(size: 10.5)).foregroundStyle(.red)
             }
         }
-        .padding(14)
+        .padding(isExpanded ? 14 : 11)
         .background(Card())
+    }
+
+    private var compactActivePill: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            HStack(spacing: 5) {
+                Circle().fill(Color.green).frame(width: 6, height: 6)
+                if let end = awake.endDate {
+                    Text("\(awake.mode?.title ?? "") · \(Fmt.clock(Int(end.timeIntervalSince(ctx.date))))")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                } else {
+                    Text("\(awake.mode?.title ?? "") · ∞")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Capsule().fill(Color.green.opacity(0.16)))
+        }
     }
 
     private var statusPill: some View {

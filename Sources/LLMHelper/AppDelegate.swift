@@ -10,6 +10,7 @@ private actor ScanCoordinator {
     private let codex = CodexScanner()
     private let gemini = GeminiScanner()
     private let agy = AntigravityScanner()
+    private let extra = ExtraToolsScanner()
     private let agyReader = AntigravityReader()
 
     func run(fetchLimits: Bool, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> (codex: ProviderLimits?, gemini: ProviderLimits?, desktopClaude: ProviderLimits?) {
@@ -17,6 +18,7 @@ private actor ScanCoordinator {
         nonisolated(unsafe) let x = codex
         nonisolated(unsafe) let g = gemini
         nonisolated(unsafe) let a = agy
+        nonisolated(unsafe) let e = extra
         let reader = agyReader
 
         var geminiLimits: ProviderLimits?
@@ -25,6 +27,7 @@ private actor ScanCoordinator {
             group.addTask { x.scan(emit: emit); return nil }
             group.addTask { g.scan(emit: emit); return nil }
             group.addTask { a.scan(emit: emit); return nil }
+            group.addTask { e.scan(emit: emit); return nil }
             if fetchLimits {
                 group.addTask { await reader.fetchLimits() }
             }
@@ -32,6 +35,7 @@ private actor ScanCoordinator {
                 if let r = res { geminiLimits = r }
             }
         }
+        ScanCache.shared.flushIfNeeded()
         let desktopClaude = fetchLimits ? claude.readDesktopLimitsFallback(existing: existingClaudeLimits) : nil
         return (codex.latestLimits, geminiLimits, desktopClaude)
     }
@@ -124,6 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
                 else { try SMAppService.mainApp.register() }
             } catch { NSLog("LLM Helper: login item: \(error)") }
+            self?.store.forceRecompute()
+        }
+        actions.isNotificationsEnabled = { QuotaNotifier.shared.isEnabled }
+        actions.toggleNotifications = { [weak self] in
+            QuotaNotifier.shared.isEnabled.toggle()
             self?.store.forceRecompute()
         }
         actions.installExtension = { [weak self] in self?.openExtensionInstall() }

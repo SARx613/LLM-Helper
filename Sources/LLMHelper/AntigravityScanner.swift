@@ -112,8 +112,17 @@ final class AntigravityScanner {
             let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
             let prev = seen[path]
             if let p = prev, p.mtime == mtime, p.size == size { continue }
+            if prev == nil, let cached = ScanCache.shared.lookup(path: path, mtime: mtime, size: size) {
+                let maxIdx = cached.compactMap { Int64($0.key.split(separator: ":").last ?? "") }.max() ?? -1
+                seen[path] = Seen(mtime: mtime, size: size, lastIdx: maxIdx)
+                if !cached.isEmpty { emit(cached) }
+                continue
+            }
             let (events, last) = readDB(path, name: String(name.dropLast(3)), after: prev?.lastIdx ?? -1, fileDate: mtime)
             seen[path] = Seen(mtime: mtime, size: size, lastIdx: max(last, prev?.lastIdx ?? -1))
+            if prev == nil {
+                ScanCache.shared.store(path: path, mtime: mtime, size: size, events: events)
+            }
             if !events.isEmpty { emit(events) }
         }
     }

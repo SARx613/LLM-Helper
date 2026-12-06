@@ -97,43 +97,70 @@ function sumTextLen(obj) {
   return n;
 }
 
-// Synchronise les sessions Claude Code Web (passées et en cours, jusqu'à 30 jours)
+// Synchronise les sessions Claude Code Web (passées, archivées et en cours, jusqu'à 30 jours)
 async function syncClaudeCodeSessions(org) {
   const headerSets = [
     { 'anthropic-version': '2023-06-01', 'anthropic-beta': 'ccr-byoc-2025-07-29', 'x-organization-uuid': org.uuid },
     { 'anthropic-version': '2023-06-01', 'anthropic-beta': 'managed-agents-2026-04-01', 'x-organization-uuid': org.uuid },
     { 'x-organization-uuid': org.uuid },
   ];
-  const listUrls = [
-    'https://claude.ai/v1/sessions?limit=30',
-    `https://claude.ai/api/organizations/${org.uuid}/code/sessions?limit=30`,
-    `https://claude.ai/api/organizations/${org.uuid}/sessions?limit=30`,
+  const listBases = [
+    'https://claude.ai/v1/sessions',
+    `https://claude.ai/api/organizations/${org.uuid}/code/sessions`,
+    `https://claude.ai/api/organizations/${org.uuid}/sessions`,
   ];
 
-  let sessions = null;
   let workingBase = null;
   let workingHeaders = null;
+  const sessionMap = new Map();
 
-  outer: for (const url of listUrls) {
+  outer: for (const base of listBases) {
     for (const headers of headerSets) {
       try {
-        const r = await fetchWithTimeout(url, { credentials: 'include', headers }, 8000);
+        const r = await fetchWithTimeout(`${base}?limit=50`, { credentials: 'include', headers }, 8000);
         if (!r.ok) continue;
         const j = await r.json();
         const arr = Array.isArray(j) ? j : (j.data || j.sessions || j.items);
         if (Array.isArray(arr)) {
-          sessions = arr;
-          workingBase = url.split('?')[0];
+          workingBase = base;
           workingHeaders = headers;
+          for (const s of arr) { const id = s.id || s.uuid || s.session_id; if (id) sessionMap.set(id, s); }
+          // Récupère aussi la page suivante + les sessions archivées (ex. sessions terminées hier)
+          if (j.has_more && j.last_id) {
+            try {
+              const r2 = await fetchWithTimeout(`${base}?limit=50&after_id=${encodeURIComponent(j.last_id)}`, { credentials: 'include', headers }, 8000);
+              if (r2.ok) {
+                const j2 = await r2.json();
+                for (const s of (j2.data || j2.sessions || j2.items || [])) {
+                  const id = s.id || s.uuid || s.session_id; if (id) sessionMap.set(id, s);
+                }
+              }
+            } catch (_) {}
+          }
+          for (const qs of ['include_archived=true', 'archived=true', 'status=archived']) {
+            try {
+              const ra = await fetchWithTimeout(`${base}?limit=50&${qs}`, { credentials: 'include', headers }, 8000);
+              if (ra.ok) {
+                const ja = await ra.json();
+                for (const s of (ja.data || ja.sessions || ja.items || [])) {
+                  const id = s.id || s.uuid || s.session_id; if (id) sessionMap.set(id, s);
+                }
+              }
+            } catch (_) {}
+          }
           break outer;
         }
       } catch (_) { /* essaie le suivant */ }
     }
   }
-  if (!sessions || !sessions.length) return;
+  const sessions = [...sessionMap.values()];
+  if (!sessions.length) return;
+
+  // Trier des plus récentes aux plus anciennes
+  sessions.sort((a, b) => parseTimestampMs(b.updated_at || b.created_at) - parseTimestampMs(a.updated_at || a.created_at));
 
   const cutoff = Date.now() - 30 * 86400 * 1000;
-  for (const s of sessions.slice(0, 25)) {
+  for (const s of sessions.slice(0, 40)) {
     const sid = s.id || s.uuid || s.session_id;
     if (!sid) continue;
     const updatedStr = s.updated_at || s.created_at || '';
@@ -141,11 +168,12 @@ async function syncClaudeCodeSessions(org) {
     if (updatedMs < cutoff) continue;
     if (syncedSessions.get('c:' + sid) === updatedStr) continue;
 
-    // Récupère les évènements de la session (avec pagination limitée à 5 pages)
+    // Récupère les évènements de la session (jusqu'à 30 pages) et déduplique par message.id
+    // pour ne pas compter plusieurs fois les fragments streaming d'un même tour.
     let page = null;
-    let totalSent = 0;
+    const dedup = new Map();
     const sessionModel = (s.session_context && s.session_context.model) || s.model || '';
-    for (let p = 0; p < 5; p++) {
+    for (let p = 0; p < 30; p++) {
       const evUrl = `${workingBase}/${encodeURIComponent(sid)}/events` + (page ? `?after_id=${encodeURIComponent(page)}` : '');
       let evJson;
       try {
@@ -159,27 +187,30 @@ async function syncClaudeCodeSessions(org) {
 
       for (let i = 0; i < list.length; i++) {
         const ev = list[i];
-        const evId = ev.id || ev.uuid || `${p}_${i}`;
-        const ts = parseTimestampMs(ev.created_at || ev.timestamp || updatedStr);
+        const msgId = (ev.message && ev.message.id) || ev.request_id || ev.id || ev.uuid || `${p}_${i}`;
+        const ts = parseTimestampMs(ev.timestamp || ev.created_at || (ev.message && ev.message.created_at) || updatedStr);
         const exact = extractUsageFromEvent(ev);
         if (exact) {
-          await send({
-            kind: 'usage',
-            provider: 'claude',
-            source: 'remote',
-            model: exact.model || sessionModel || 'claude-sonnet-5-5',
-            conv: '/code/' + sid,
-            tokens: exact.tokens,
-            promptChars: 0,
-            responseChars: 0,
-            ts,
-            id: `ccw:${sid}:${evId}`,
-          });
-          totalSent++;
-        } else if (ev.type === 'assistant' || ev.type === 'agent.message') {
+          const prev = dedup.get(msgId);
+          // Garde le fragment final (celui avec le plus de tokens de sortie)
+          if (!prev || exact.tokens.output >= prev.tokens.output) {
+            dedup.set(msgId, {
+              kind: 'usage',
+              provider: 'claude',
+              source: 'remote',
+              model: exact.model || sessionModel || 'claude-sonnet-5-5',
+              conv: '/code/' + sid,
+              tokens: exact.tokens,
+              promptChars: 0,
+              responseChars: 0,
+              ts,
+              id: `ccw2:${sid}:${msgId}`,
+            });
+          }
+        } else if ((ev.type === 'assistant' || ev.type === 'agent.message') && !dedup.has(msgId)) {
           const chars = sumTextLen(ev);
           if (chars > 20) {
-            await send({
+            dedup.set(msgId, {
               kind: 'usage',
               provider: 'claude',
               source: 'remote',
@@ -188,9 +219,8 @@ async function syncClaudeCodeSessions(org) {
               promptChars: 0,
               responseChars: chars,
               ts,
-              id: `ccw:${sid}:${evId}`,
+              id: `ccw2:${sid}:${msgId}`,
             });
-            totalSent++;
           }
         }
       }
@@ -198,7 +228,11 @@ async function syncClaudeCodeSessions(org) {
       else break;
     }
 
-    if (totalSent > 0 || updatedMs < Date.now() - 3600 * 1000) {
+    for (const payload of dedup.values()) {
+      await send(payload);
+    }
+
+    if (dedup.size > 0 || updatedMs < Date.now() - 3600 * 1000) {
       syncedSessions.set('c:' + sid, updatedStr);
     }
   }

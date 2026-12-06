@@ -3,395 +3,624 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LLM Helper — Suivi coûts API & quotas IA pour macOS</title>
+  <title>LLM Helper — Tes coûts & quotas IA dans la barre de menus macOS</title>
   <meta name="description" content="Suis en temps réel tes coûts équivalents API et quotas Claude, Gemini, ChatGPT et Mistral dans ta barre de menus macOS. 100 % local." />
   <link rel="icon" type="image/png" href="/icon.png" />
   <style>
     :root {
-      --bg: #0b0c10;
-      --surface: rgba(255, 255, 255, 0.04);
-      --surface-hover: rgba(255, 255, 255, 0.07);
+      --bg: #07080b;
+      --surface: rgba(255, 255, 255, 0.045);
       --border: rgba(255, 255, 255, 0.09);
-      --text: #f4f5f7;
-      --muted: #9ca3af;
-      --claude: #d97757;
-      --openai: #10a37f;
-      --gemini: #4285f4;
+      --text: #f5f7fa;
+      --muted: #8b94a6;
+      --claude: #e07a56;
+      --openai: #10b981;
+      --gemini: #4f86f7;
       --mistral: #f5b81a;
-      --accent: #3b82f6;
-      --radius: 18px;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
-      background:
-        radial-gradient(900px 500px at 50% -120px, rgba(66, 133, 244, 0.16), transparent 70%),
-        radial-gradient(600px 400px at 85% 15%, rgba(217, 119, 87, 0.12), transparent 65%),
-        var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+      background: var(--bg);
       color: var(--text);
-      line-height: 1.55;
-      min-height: 100vh;
       -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
     }
 
-    .wrap {
-      max-width: 920px;
+    .bg-glow {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      background:
+        radial-gradient(1100px 620px at 50% -10%, rgba(79, 134, 247, 0.18), transparent 65%),
+        radial-gradient(700px 500px at 80% 35%, rgba(224, 122, 86, 0.12), transparent 65%),
+        radial-gradient(600px 450px at 15% 60%, rgba(16, 185, 129, 0.08), transparent 65%);
+    }
+
+    .container {
+      position: relative;
+      z-index: 1;
+      max-width: 1120px;
       margin: 0 auto;
-      padding: 40px 22px 80px;
+      padding: 0 28px;
     }
 
+    /* NAV */
     nav {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 56px;
+      padding: 28px 0;
     }
     .brand {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 11px;
+      font-size: 17px;
       font-weight: 700;
-      font-size: 16px;
       letter-spacing: -0.02em;
+      text-decoration: none;
+      color: var(--text);
     }
     .brand img {
-      width: 30px;
-      height: 30px;
-      border-radius: 7px;
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
     }
-    .nav-links {
+    .nav-right {
       display: flex;
       align-items: center;
-      gap: 18px;
-      font-size: 13.5px;
+      gap: 24px;
+      font-size: 14px;
     }
-    .nav-links a {
+    .nav-right a {
       color: var(--muted);
       text-decoration: none;
       transition: color 0.15s;
     }
-    .nav-links a:hover { color: var(--text); }
+    .nav-right a:hover { color: var(--text); }
 
+    /* HERO SPLIT */
     .hero {
-      text-align: center;
-      margin-bottom: 52px;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      align-items: center;
+      gap: 64px;
+      padding: 44px 0 88px;
     }
-    .pill {
+
+    .badge {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 5px 13px;
+      padding: 6px 14px;
       border-radius: 999px;
-      background: var(--surface);
+      background: rgba(255, 255, 255, 0.05);
       border: 1px solid var(--border);
-      font-size: 12.5px;
+      font-size: 13px;
       color: var(--muted);
-      margin-bottom: 22px;
+      margin-bottom: 24px;
     }
-    .pill .dot {
-      width: 7px;
-      height: 7px;
+    .badge .dot {
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
       background: #22c55e;
-      box-shadow: 0 0 8px #22c55e;
+      box-shadow: 0 0 10px #22c55e;
     }
-    .pill strong { color: var(--text); font-weight: 600; }
+    .badge strong { color: var(--text); font-weight: 600; }
 
     h1 {
-      font-size: clamp(32px, 5.2vw, 50px);
+      font-size: clamp(40px, 5vw, 62px);
       font-weight: 800;
-      letter-spacing: -0.035em;
-      line-height: 1.08;
-      margin-bottom: 16px;
+      letter-spacing: -0.04em;
+      line-height: 1.04;
+      margin-bottom: 22px;
     }
     .grad {
-      background: linear-gradient(95deg, #fff 20%, #93c5fd 60%, #f5a68a 100%);
+      background: linear-gradient(100deg, #ffffff 10%, #a5c4ff 55%, #f5a68a 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
-    .sub {
-      max-width: 600px;
-      margin: 0 auto 30px;
-      font-size: 16.5px;
+
+    .lead {
+      font-size: 18px;
+      line-height: 1.6;
       color: var(--muted);
+      max-width: 520px;
+      margin-bottom: 34px;
     }
 
-    .cta-row {
+    .actions {
       display: flex;
       flex-wrap: wrap;
-      justify-content: center;
-      gap: 12px;
-      margin-bottom: 16px;
+      gap: 14px;
+      margin-bottom: 18px;
     }
     .btn {
       display: inline-flex;
       align-items: center;
-      justify-content: center;
-      gap: 9px;
-      padding: 13px 22px;
-      border-radius: 13px;
-      font-size: 15px;
-      font-weight: 600;
-      text-decoration: none;
-      transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
-      cursor: pointer;
-    }
-    .btn:hover { transform: translateY(-1px); }
-    .btn-primary {
-      background: #ffffff;
-      color: #0b0c10;
-      box-shadow: 0 8px 30px rgba(255, 255, 255, 0.12);
-    }
-    .btn-primary:hover { background: #e8ecf5; }
-    .btn-secondary {
-      background: var(--surface);
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
-    .btn-secondary:hover {
-      background: var(--surface-hover);
-      border-color: rgba(255, 255, 255, 0.2);
-    }
-
-    .meta-note {
-      font-size: 12.5px;
-      color: var(--muted);
-    }
-
-    .providers {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: center;
       gap: 10px;
-      margin: 34px 0 56px;
-    }
-    .chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      padding: 6px 12px;
-      border-radius: 10px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      font-size: 12.5px;
-      color: #d1d5db;
-    }
-    .chip i {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      display: inline-block;
-    }
-
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-      gap: 14px;
-      margin-bottom: 56px;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 20px;
-    }
-    .card h3 {
+      padding: 15px 26px;
+      border-radius: 14px;
       font-size: 15.5px;
       font-weight: 650;
-      margin-bottom: 6px;
-      letter-spacing: -0.01em;
+      text-decoration: none;
+      transition: transform 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
     }
-    .card p {
-      font-size: 13.5px;
+    .btn:hover { transform: translateY(-2px); }
+    .btn-primary {
+      background: #ffffff;
+      color: #07080b;
+      box-shadow: 0 12px 36px rgba(255, 255, 255, 0.16);
+    }
+    .btn-primary:hover { background: #eaf0ff; }
+    .btn-glass {
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(12px);
+    }
+    .btn-glass:hover {
+      background: rgba(255, 255, 255, 0.1);
+      border-color: rgba(255, 255, 255, 0.24);
+    }
+
+    .sub-note {
+      font-size: 13px;
       color: var(--muted);
     }
 
-    .section-title {
-      font-size: 22px;
-      font-weight: 750;
-      letter-spacing: -0.02em;
-      margin-bottom: 18px;
-      text-align: center;
+    /* LIVE MACOS POPOVER MOCKUP */
+    .stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
     }
+    .menubar {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 14px;
+      border-radius: 10px;
+      background: rgba(28, 30, 38, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      backdrop-filter: blur(16px);
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+    .mb-item { display: inline-flex; align-items: center; gap: 5px; }
+    .mb-tag { font-size: 9px; opacity: 0.6; font-weight: 600; }
+    .mb-sep { width: 1px; height: 14px; background: rgba(255, 255, 255, 0.2); }
+
+    .popover {
+      width: 100%;
+      max-width: 380px;
+      background: rgba(24, 26, 34, 0.82);
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      border-radius: 20px;
+      padding: 16px;
+      backdrop-filter: blur(28px);
+      box-shadow:
+        0 32px 80px rgba(0, 0, 0, 0.65),
+        0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+    }
+    .pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .pop-live {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    .pop-live i {
+      width: 6px; height: 6px; border-radius: 50%; background: #22c55e; display: inline-block;
+    }
+
+    .pop-card {
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 14px;
+      padding: 13px;
+      margin-bottom: 10px;
+    }
+    .pop-card:last-child { margin-bottom: 0; }
+
+    .seg {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 3px;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 3px;
+      border-radius: 9px;
+      margin-bottom: 14px;
+    }
+    .seg button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 5px 0;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .seg button.active {
+      background: rgba(255, 255, 255, 0.14);
+      color: #fff;
+    }
+
+    .donut-row {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .donut-wrap {
+      position: relative;
+      width: 112px;
+      height: 112px;
+      flex-shrink: 0;
+    }
+    .donut-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    .donut-center strong { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; }
+    .donut-center span { font-size: 10px; color: var(--muted); }
+
+    .legend { flex: 1; display: flex; flex-direction: column; gap: 9px; font-size: 13px; }
+    .leg-row { display: flex; align-items: center; justify-content: space-between; }
+    .leg-left { display: flex; align-items: center; gap: 8px; }
+    .leg-dot { width: 8px; height: 8px; border-radius: 50%; }
+
+    .awake-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .awake-pill {
+      font-size: 11px;
+      color: var(--muted);
+      background: rgba(255, 255, 255, 0.07);
+      padding: 3px 9px;
+      border-radius: 999px;
+    }
+
+    .prov-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .prov-title { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 650; }
+    .prov-plan {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(224, 122, 86, 0.2);
+      color: var(--claude);
+    }
+    .bar-row { margin-bottom: 8px; }
+    .bar-row:last-child { margin-bottom: 0; }
+    .bar-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .bar-meta strong { color: var(--text); }
+    .bar-track {
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.09);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+    }
+
+    /* INSTALL STRIP */
+    .install {
+      padding: 48px 0 80px;
+      border-top: 1px solid var(--border);
+    }
+    .install-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-bottom: 32px;
+    }
+    .install h2 {
+      font-size: clamp(24px, 3vw, 32px);
+      font-weight: 750;
+      letter-spacing: -0.03em;
+    }
+    .install-sub { font-size: 15px; color: var(--muted); }
 
     .steps {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-      gap: 14px;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
       margin-bottom: 24px;
     }
     .step {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 20px;
+      border-radius: 18px;
+      padding: 24px;
     }
-    .step-num {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 26px;
-      height: 26px;
-      border-radius: 8px;
-      background: rgba(59, 130, 246, 0.18);
-      color: #93c5fd;
-      font-size: 13px;
+    .step-n {
+      font-size: 12px;
       font-weight: 700;
+      color: #93c5fd;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
       margin-bottom: 10px;
     }
-    .step h4 {
-      font-size: 15px;
-      font-weight: 650;
-      margin-bottom: 6px;
-    }
-    .step p {
-      font-size: 13px;
-      color: var(--muted);
+    .step h3 { font-size: 17px; font-weight: 650; margin-bottom: 8px; }
+    .step p { font-size: 14px; color: var(--muted); line-height: 1.55; }
+    .step code {
+      background: rgba(255, 255, 255, 0.08);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 12.5px;
+      color: #e5e7eb;
     }
 
-    .cmd-box {
-      background: rgba(0, 0, 0, 0.45);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 14px 16px;
+    .cmd {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 48px;
+      gap: 16px;
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 18px;
     }
-    .cmd-box code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-      font-size: 12.5px;
-      color: #e5e7eb;
+    .cmd code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      color: #d1d5db;
       overflow-x: auto;
       white-space: nowrap;
     }
-    .copy-btn {
+    .copy {
       flex-shrink: 0;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      color: var(--text);
-      padding: 6px 12px;
-      border-radius: 8px;
-      font-size: 12px;
+      background: rgba(255, 255, 255, 0.09);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #fff;
+      padding: 7px 14px;
+      border-radius: 9px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
     }
-    .copy-btn:hover { background: var(--surface-hover); }
+    .copy:hover { background: rgba(255, 255, 255, 0.16); }
 
     footer {
-      text-align: center;
-      font-size: 12.5px;
-      color: var(--muted);
       border-top: 1px solid var(--border);
-      padding-top: 24px;
+      padding: 28px 0 44px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--muted);
     }
     footer a { color: #d1d5db; text-decoration: none; }
     footer a:hover { text-decoration: underline; }
+
+    @media (max-width: 880px) {
+      .hero { grid-template-columns: 1fr; gap: 44px; padding: 20px 0 64px; }
+      .steps { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <div class="bg-glow"></div>
+  <div class="container">
     <nav>
-      <div class="brand">
+      <a class="brand" href="/">
         <img src="/icon.png" alt="LLM Helper" />
         <span>LLM Helper</span>
-      </div>
-      <div class="nav-links">
+      </a>
+      <div class="nav-right">
         <a href="#install">Installation</a>
-        <a href="https://github.com/SARx613/LLM-Helper/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/SARx613/LLM-Helper/releases" target="_blank" rel="noopener">Versions</a>
         <a href="https://github.com/SARx613/LLM-Helper" target="_blank" rel="noopener">GitHub</a>
       </div>
     </nav>
 
     <section class="hero">
-      <div class="pill">
-        <span class="dot"></span>
-        <span>macOS 14+ · 100 % local · <strong id="ver-badge">v1.2.0</strong></span>
-      </div>
-      <h1>Tes coûts API & quotas IA,<br /><span class="grad">en direct dans la barre de menus.</span></h1>
-      <p class="sub">
-        Suis en temps réel ta consommation Claude, Gemini, ChatGPT et Mistral (CLI, IDE, navigateur et sessions en ligne) avec mises à jour automatiques et mode Caffeine intégré.
-      </p>
+      <div>
+        <div class="badge">
+          <span class="dot"></span>
+          <span>macOS 14+ · 100 % local · <strong id="ver-badge">v1.3.0</strong></span>
+        </div>
+        <h1>Tes quotas IA,<br /><span class="grad">toujours sous les yeux.</span></h1>
+        <p class="lead">
+          Suis en direct tes coûts API et limites <strong>Claude</strong>, <strong>Gemini</strong>, <strong>ChatGPT</strong> et <strong>Mistral</strong> (CLI, IDE et navigateur) depuis ta barre de menus, avec mises à jour en 1 clic.
+        </p>
 
-      <div class="cta-row">
-        <a id="dl-app" class="btn btn-primary" href="https://github.com/SARx613/LLM-Helper/releases/latest/download/LLM-Helper.zip">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          Télécharger pour macOS
-        </a>
-        <a id="dl-ext" class="btn btn-secondary" href="https://github.com/SARx613/LLM-Helper/releases/latest/download/LLM-Helper-Extension.zip">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
-          Extension Chrome / Brave (.zip)
-        </a>
-      </div>
-      <div class="meta-note" id="release-meta">
-        L'extension est aussi incluse directement dans l'application.
+        <div class="actions">
+          <a id="dl-app" class="btn btn-primary" href="https://github.com/SARx613/LLM-Helper/releases/latest/download/LLM-Helper.zip">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            Télécharger pour macOS
+          </a>
+          <a id="dl-ext" class="btn btn-glass" href="https://github.com/SARx613/LLM-Helper/releases/latest/download/LLM-Helper-Extension.zip">
+            Extension Chrome (.zip)
+          </a>
+        </div>
+        <div class="sub-note" id="release-meta">
+          Gratuit · Open source · Aucune donnée ne quitte ton Mac.
+        </div>
       </div>
 
-      <div class="providers">
-        <span class="chip"><i style="background:var(--claude)"></i>Claude Code · Cowork · Web</span>
-        <span class="chip"><i style="background:var(--gemini)"></i>Gemini · Antigravity · AI Studio</span>
-        <span class="chip"><i style="background:var(--openai)"></i>ChatGPT · Codex CLI & Web</span>
-        <span class="chip"><i style="background:var(--mistral)"></i>Mistral Le Chat</span>
+      <!-- APERÇU INTERACTIF DE L'APP -->
+      <div class="stage">
+        <div class="menubar">
+          <span class="mb-item" style="color:var(--claude)">✳ 42% <span class="mb-tag">5h</span></span>
+          <span class="mb-item" style="color:var(--gemini)">✦ 7% <span class="mb-tag">Gemini</span></span>
+          <span class="mb-sep"></span>
+          <span id="mb-cost">$34</span>
+        </div>
+
+        <div class="popover">
+          <div class="pop-head">
+            <span>LLM Helper</span>
+            <span class="pop-live"><i></i> Live &nbsp;↻</span>
+          </div>
+
+          <div class="pop-card">
+            <div class="seg">
+              <button class="active" onclick="setPeriod('today', this)">Aujourd'hui</button>
+              <button onclick="setPeriod('week', this)">7 jours</button>
+              <button onclick="setPeriod('month', this)">30 jours</button>
+            </div>
+            <div class="donut-row">
+              <div class="donut-wrap">
+                <svg viewBox="0 0 42 42" width="112" height="112" style="transform:rotate(-90deg)">
+                  <circle cx="21" cy="21" r="15.9" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="4.2"/>
+                  <circle id="arc-claude" cx="21" cy="21" r="15.9" fill="none" stroke="#e07a56" stroke-width="4.2" stroke-dasharray="78 22" stroke-linecap="round"/>
+                  <circle id="arc-gemini" cx="21" cy="21" r="15.9" fill="none" stroke="#4f86f7" stroke-width="4.2" stroke-dasharray="16 84" stroke-dashoffset="-80" stroke-linecap="round"/>
+                </svg>
+                <div class="donut-center">
+                  <strong id="d-total">$34.12</strong>
+                  <span>dollars</span>
+                </div>
+              </div>
+              <div class="legend">
+                <div class="leg-row">
+                  <span class="leg-left"><span class="leg-dot" style="background:var(--claude)"></span>Claude</span>
+                  <strong id="d-claude">$28.40</strong>
+                </div>
+                <div class="leg-row">
+                  <span class="leg-left"><span class="leg-dot" style="background:var(--gemini)"></span>Gemini</span>
+                  <strong id="d-gemini">$5.72</strong>
+                </div>
+                <div class="leg-row">
+                  <span class="leg-left"><span class="leg-dot" style="background:var(--openai)"></span>OpenAI</span>
+                  <strong id="d-openai" style="color:var(--muted)">$0</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pop-card">
+            <div class="awake-row">
+              <span>🌙 Éveil</span>
+              <span class="awake-pill">Veille normale &nbsp;›</span>
+            </div>
+          </div>
+
+          <div class="pop-card">
+            <div class="prov-head">
+              <span class="prov-title">Claude <span class="prov-plan">Pro</span></span>
+              <strong id="c-cost">$28.40</strong>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>Session 5 h</span><span>reset dans 3 h 40 · <strong>42 %</strong></span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:42%;background:linear-gradient(90deg,#e07a5699,#e07a56)"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span>Semaine</span><span>reset dans 4 j · <strong>74 %</strong></span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:74%;background:linear-gradient(90deg,#e07a5699,#e07a56)"></div></div>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
-    <section class="grid">
-      <div class="card">
-        <h3>Coûts & quotas en temps réel</h3>
-        <p>Lit les logs locaux exacts (Claude Code, Codex, Gemini CLI, Antigravity) et synchronise tes sessions Claude Code Web & Codex Web.</p>
+    <section class="install" id="install">
+      <div class="install-head">
+        <div>
+          <h2>Prêt en 30 secondes.</h2>
+          <p class="install-sub">Trois étapes simples — les mises à jour suivantes se font en 1 clic dans l'app.</p>
+        </div>
       </div>
-      <div class="card">
-        <h3>100 % privé et local</h3>
-        <p>Aucun texte de conversation ne quitte ta machine. L'extension parle uniquement à <code>127.0.0.1</code>.</p>
+
+      <div class="steps">
+        <div class="step">
+          <div class="step-n">Étape 1</div>
+          <h3>Installe l'app</h3>
+          <p>Décompresse <strong>LLM-Helper.zip</strong> et glisse <strong>LLM Helper.app</strong> dans ton dossier <em>Applications</em>.</p>
+        </div>
+        <div class="step">
+          <div class="step-n">Étape 2</div>
+          <h3>Ouvre sur macOS</h3>
+          <p>Au premier lancement, fais clic droit → <strong>Ouvrir</strong> (ou lance la commande ci-dessous dans Terminal).</p>
+        </div>
+        <div class="step">
+          <div class="step-n">Étape 3</div>
+          <h3>Active l'extension Chrome</h3>
+          <p>Ouvre <code>chrome://extensions</code> → active <strong>Mode développeur</strong> → <strong>Charger l'extension non empaquetée</strong> sur le dossier décompressé.</p>
+        </div>
       </div>
-      <div class="card">
-        <h3>Mises à jour en 1 clic</h3>
-        <p>Dès qu'une nouvelle version sort, un bandeau apparaît dans l'app pour télécharger et installer la mise à jour automatiquement.</p>
+
+      <div class="cmd">
+        <code id="q-cmd">xattr -dr com.apple.quarantine "/Applications/LLM Helper.app" && open "/Applications/LLM Helper.app"</code>
+        <button class="copy" onclick="copyCmd(this)">Copier</button>
       </div>
     </section>
-
-    <h2 class="section-title" id="install">Installation en 3 étapes</h2>
-    <section class="steps">
-      <div class="step">
-        <div class="step-num">1</div>
-        <h4>Installe l'application</h4>
-        <p>Télécharge <strong>LLM-Helper.zip</strong>, décompresse-le et glisse <strong>LLM Helper.app</strong> dans ton dossier <em>Applications</em>.</p>
-      </div>
-      <div class="step">
-        <div class="step-num">2</div>
-        <h4>Autorise au 1er lancement</h4>
-        <p>Si macOS affiche un avertissement (app non signée App Store), fais clic droit → <strong>Ouvrir</strong>, ou colle la commande ci-dessous dans Terminal.</p>
-      </div>
-      <div class="step">
-        <div class="step-num">3</div>
-        <h4>Ajoute l'extension Chrome</h4>
-        <p>Décompresse <strong>LLM-Helper-Extension.zip</strong> (ou clique sur <em>Installer</em> dans l'app), ouvre <code>chrome://extensions</code>, active le <strong>Mode développeur</strong> → <strong>Charger l'extension non empaquetée</strong>.</p>
-      </div>
-    </section>
-
-    <div class="cmd-box">
-      <code id="quarantine-cmd">xattr -dr com.apple.quarantine "/Applications/LLM Helper.app" && open "/Applications/LLM Helper.app"</code>
-      <button class="copy-btn" onclick="copyCmd(this)">Copier</button>
-    </div>
 
     <footer>
-      Fait avec soin par <a href="https://github.com/SARx613" target="_blank" rel="noopener">SARx613</a> · Open source sur <a href="https://github.com/SARx613/LLM-Helper" target="_blank" rel="noopener">GitHub</a>
+      <span>LLM Helper · 100 % local, aucun compte ni clé API requis.</span>
+      <span>Par <a href="https://github.com/SARx613" target="_blank" rel="noopener">SARx613</a> · <a href="https://github.com/SARx613/LLM-Helper" target="_blank" rel="noopener">Code source</a></span>
     </footer>
   </div>
 
   <script>
+    const DATA = {
+      today: { total: '$34.12', mb: '$34', claude: '$28.40', gemini: '$5.72', openai: '$0', a1: '81 19', a2: '15 85', o2: '-83' },
+      week:  { total: '$168',   mb: '$34', claude: '$112',   gemini: '$56.18', openai: '$0', a1: '65 35', a2: '31 69', o2: '-67' },
+      month: { total: '$583',   mb: '$34', claude: '$520',   gemini: '$62.50', openai: '$0', a1: '87 13', a2: '9 91',  o2: '-89' },
+    };
+    function setPeriod(p, btn) {
+      document.querySelectorAll('.seg button').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      const d = DATA[p];
+      document.getElementById('d-total').textContent = d.total;
+      document.getElementById('d-claude').textContent = d.claude;
+      document.getElementById('c-cost').textContent = d.claude;
+      document.getElementById('d-gemini').textContent = d.gemini;
+      document.getElementById('d-openai').textContent = d.openai;
+      document.getElementById('arc-claude').setAttribute('stroke-dasharray', d.a1);
+      document.getElementById('arc-gemini').setAttribute('stroke-dasharray', d.a2);
+      document.getElementById('arc-gemini').setAttribute('stroke-dashoffset', d.o2);
+    }
     function copyCmd(btn) {
-      const txt = document.getElementById('quarantine-cmd').textContent;
-      navigator.clipboard.writeText(txt).then(() => {
+      navigator.clipboard.writeText(document.getElementById('q-cmd').textContent).then(() => {
         btn.textContent = 'Copié ✓';
-        setTimeout(() => (btn.textContent = 'Copier'), 1800);
+        setTimeout(() => (btn.textContent = 'Copier'), 1600);
       });
     }
-
     fetch('https://api.github.com/repos/SARx613/LLM-Helper/releases/latest')
       .then((r) => (r.ok ? r.json() : null))
       .then((rel) => {
@@ -402,10 +631,6 @@
         const extZip = assets.find((a) => a.name === 'LLM-Helper-Extension.zip');
         if (appZip) document.getElementById('dl-app').href = appZip.browser_download_url;
         if (extZip) document.getElementById('dl-ext').href = extZip.browser_download_url;
-        if (rel.published_at) {
-          const d = new Date(rel.published_at).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
-          document.getElementById('release-meta').textContent = `Dernière version : ${rel.tag_name} (${d}) · Extension aussi incluse dans l'app.`;
-        }
       })
       .catch(() => {});
   </script>

@@ -15,6 +15,8 @@ if CommandLine.arguments.contains("--report") {
     codex.scan(emit: emit)
     GeminiScanner().scan(emit: emit)
     AntigravityScanner().scan(emit: emit)
+    ExtraToolsScanner().scan(emit: emit)
+    ScanCache.shared.flushIfNeeded()
     var dedup: [String: UsageEvent] = [:]
     for e in all { dedup[e.key] = e }
     let snap = SnapshotBuilder.build(events: Array(dedup.values))
