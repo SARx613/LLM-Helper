@@ -1,0 +1,252 @@
+import SwiftUI
+
+enum Provider: String, CaseIterable, Codable, Identifiable {
+    case claude, openai, gemini, mistral
+
+    var id: String { rawValue }
+
+    var name: String {
+        switch self {
+        case .claude: return "Claude"
+        case .openai: return "ChatGPT · Codex"
+        case .gemini: return "Gemini"
+        case .mistral: return "Mistral"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .claude: return "Claude"
+        case .openai: return "OpenAI"
+        case .gemini: return "Gemini"
+        case .mistral: return "Mistral"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .claude: return Color(red: 0.85, green: 0.47, blue: 0.34)
+        case .openai: return Color(red: 0.06, green: 0.64, blue: 0.50)
+        case .gemini: return Color(red: 0.26, green: 0.52, blue: 0.96)
+        case .mistral: return Color(red: 0.96, green: 0.72, blue: 0.10)
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .claude: return "asterisk"
+        case .openai: return "hexagon"
+        case .gemini: return "sparkle"
+        case .mistral: return "wind"
+        }
+    }
+
+    /// Modèle de repli pour les conversations web qui n'indiquent pas le modèle.
+    var defaultWebModel: String {
+        switch self {
+        case .claude: return "claude-sonnet-5-5"
+        case .openai: return "gpt-5.4"
+        case .gemini: return "gemini-4-neon"
+        case .mistral: return "mistral-large-latest"
+        }
+    }
+}
+
+enum Source: String, Codable {
+    case cli    // Claude Code, Codex, Gemini CLI…
+    case web    // conversations dans le navigateur (estimées)
+    case ide    // éditeurs IA (Antigravity…) : usage réel lu en local
+    case remote // usage distant / en ligne déduit du quota % (Claude Code Web, mobile…)
+}
+
+struct UsageEvent: Codable {
+    var key: String
+    var ts: Date
+    var provider: Provider
+    var source: Source
+    var model: String
+    var input: Int
+    var output: Int
+    var cacheRead: Int
+    var cacheWrite: Int      // écriture de cache 5 min
+    var cacheWrite1h: Int
+    var conv: String?        // web uniquement
+    var ctx: Int?            // web uniquement : contexte cumulé après cet échange
+    var inferredCost: Double? = nil   // remote uniquement : coût déduit du delta de quota %
+
+    var totalTokens: Int { input + output + cacheRead + cacheWrite + cacheWrite1h }
+}
+
+struct Totals {
+    var input = 0
+    var output = 0
+    var cacheRead = 0
+    var cacheWrite = 0
+
+    var all: Int { input + output + cacheRead + cacheWrite }
+
+    mutating func add(_ e: UsageEvent) {
+        input += e.input
+        output += e.output
+        cacheRead += e.cacheRead
+        cacheWrite += e.cacheWrite + e.cacheWrite1h
+    }
+}
+
+struct LimitWindow: Codable, Identifiable {
+    var label: String
+    var usedPercent: Double
+    var resetsAt: Date?
+    var group: String? = nil     // ex. « Gemini », « Claude & GPT » (Antigravity)
+
+    var id: String { label }
+
+    func effectivePercent(now: Date = Date()) -> Double {
+        if let r = resetsAt, r < now { return 0 }   // fenêtre déjà réinitialisée
+        return min(max(usedPercent, 0), 100)
+    }
+}
+
+struct ProviderLimits: Codable {
+    var windows: [LimitWindow]
+    var plan: String?
+    var updated: Date
+    var source: String
+}
+
+enum Period: String, CaseIterable, Identifiable {
+    case today, yesterday, week, month
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .today: return "Aujourd'hui"
+        case .yesterday: return "Hier"
+        case .week: return "7 jours"
+        case .month: return "30 jours"
+        }
+    }
+
+    func range(now: Date = Date()) -> (Date, Date) {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: now)
+        switch self {
+        case .today: return (today, now.addingTimeInterval(3600))
+        case .yesterday: return (cal.date(byAdding: .day, value: -1, to: today)!, today)
+        case .week: return (cal.date(byAdding: .day, value: -6, to: today)!, now.addingTimeInterval(3600))
+        case .month: return (cal.date(byAdding: .day, value: -29, to: today)!, now.addingTimeInterval(3600))
+        }
+    }
+}
+
+struct ModelStat: Identifiable {
+    var id: String { provider.rawValue + model }
+    let provider: Provider
+    let model: String
+    var totals = Totals()
+    var cost = 0.0
+}
+
+struct ProviderSummary {
+    var totals = Totals()
+    var cost = 0.0
+    var cliCost = 0.0
+    var webCost = 0.0
+    var remoteCost = 0.0
+    var cliTokens = 0
+    var webTokens = 0
+    var remoteTokens = 0
+    var models: [ModelStat] = []
+    var last: Date?
+}
+
+struct Summary {
+    var providers: [Provider: ProviderSummary] = [:]
+    var total: Double { providers.values.reduce(0) { $0 + $1.cost } }
+}
+
+struct DayCost: Identifiable {
+    let day: Date
+    let cost: Double
+    var id: Date { day }
+}
+
+struct Snapshot {
+    var summaries: [Period: Summary] = [:]
+    var daily: [Provider: [DayCost]] = [:]
+    static let empty = Snapshot()
+}
+
+enum AppPaths {
+    static let support: URL = {
+        if let o = ProcessInfo.processInfo.environment["LLMH_SUPPORT_DIR"] {   // tests : dossier de données isolé
+            let u = URL(fileURLWithPath: o, isDirectory: true)
+            try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("LLM Helper", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+    static var webEvents: URL { support.appendingPathComponent("web-events.jsonl") }
+    static var remoteEvents: URL { support.appendingPathComponent("remote-events.jsonl") }
+    static var scanCache: URL { support.appendingPathComponent("scan-cache.json") }
+    static var limitsFile: URL { support.appendingPathComponent("limits.json") }
+    static var calibrationFile: URL { support.appendingPathComponent("calibration.json") }
+    static var litellm: URL { support.appendingPathComponent("litellm.json") }
+    static var extensionDir: URL { support.appendingPathComponent("extension", isDirectory: true) }
+}
+
+enum Fmt {
+    static func tokens(_ n: Int) -> String {
+        let d = Double(n)
+        switch d {
+        case 1e9...: return String(format: "%.2f Md", d / 1e9)
+        case 1e6...: return String(format: d >= 1e8 ? "%.0f M" : "%.1f M", d / 1e6)
+        case 1e3...: return String(format: d >= 1e5 ? "%.0f k" : "%.1f k", d / 1e3)
+        default: return "\(n)"
+        }
+    }
+
+    static func cost(_ v: Double) -> String {
+        if v >= 100 { return String(format: "$%.0f", v) }
+        if v >= 1 { return String(format: "$%.2f", v) }
+        if v > 0 { return String(format: "$%.2f", v) }
+        return "$0"
+    }
+
+    /// Version compacte pour la barre de menus.
+    static func barCost(_ v: Double) -> String {
+        if v >= 10 { return String(format: "$%.0f", v) }
+        if v >= 1 { return String(format: "$%.1f", v) }
+        if v >= 0.005 { return String(format: "$%.2f", v) }
+        return "$0"
+    }
+
+    static func countdown(to date: Date, now: Date = Date()) -> String {
+        let s = Int(date.timeIntervalSince(now))
+        if s <= 0 { return "maintenant" }
+        let d = s / 86400, h = (s % 86400) / 3600, m = (s % 3600) / 60
+        if d > 0 { return "\(d) j \(h) h" }
+        if h > 0 { return "\(h) h \(String(format: "%02d", m))" }
+        return "\(max(m, 1)) min"
+    }
+
+    static func clock(_ seconds: Int) -> String {
+        let s = max(seconds, 0)
+        let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, sec) }
+        return String(format: "%02d:%02d", m, sec)
+    }
+
+    static func ago(_ date: Date, now: Date = Date()) -> String {
+        let s = Int(now.timeIntervalSince(date))
+        if s < 5 { return "à l'instant" }
+        if s < 60 { return "il y a \(s) s" }
+        if s < 3600 { return "il y a \(s / 60) min" }
+        if s < 86400 { return "il y a \(s / 3600) h" }
+        return "il y a \(s / 86400) j"
+    }
+}

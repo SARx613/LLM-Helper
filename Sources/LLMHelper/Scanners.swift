@@ -1,0 +1,302 @@
+import Foundation
+
+// MARK: - Utilitaires
+
+private let isoFrac: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+private let isoPlain = ISO8601DateFormatter()
+
+func parseISODate(_ s: String) -> Date? { isoFrac.date(from: s) ?? isoPlain.date(from: s) }
+
+@inline(__always) private func int(_ any: Any?) -> Int { (any as? NSNumber)?.intValue ?? 0 }
+
+/// Lit incrémentalement les nouvelles lignes complètes d'un fichier JSONL.
+final class FileTailer {
+    private var offsets: [String: UInt64] = [:]
+
+    func readNewLines(_ path: String, _ handler: (Data) -> Void) {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        var off = offsets[path] ?? 0
+        if size < off { off = 0 }
+        if size == off { return }
+        try? fh.seek(toOffset: off)
+        var carry = Data()
+        while true {
+            let chunk = (try? fh.read(upToCount: 4 << 20)) ?? Data()
+            if chunk.isEmpty { break }
+            var buf = carry
+            buf.append(chunk)
+            guard let lastNL = buf.lastIndex(of: 0x0A) else { carry = buf; continue }
+            let complete = buf[buf.startIndex...lastNL]
+            carry = lastNL + 1 < buf.endIndex ? Data(buf[(lastNL + 1)...]) : Data()
+            for line in complete.split(separator: 0x0A, omittingEmptySubsequences: true) {
+                handler(Data(line))
+            }
+            off += UInt64(complete.count)
+        }
+        offsets[path] = off
+    }
+
+    /// Fichiers .jsonl récursifs, les plus récents d'abord. Ignore les fichiers non suivis plus vieux que `maxAgeDays`.
+    func files(in roots: [String], maxAgeDays: Int = 40) -> [String] {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-Double(maxAgeDays) * 86400)
+        var out: [(String, Date)] = []
+        for root in roots {
+            let url = URL(fileURLWithPath: (root as NSString).expandingTildeInPath)
+            guard let en = fm.enumerator(at: url, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+                                         options: [.skipsHiddenFiles]) else { continue }
+            for case let f as URL in en where f.pathExtension == "jsonl" {
+                let v = try? f.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+                guard v?.isRegularFile == true, let m = v?.contentModificationDate else { continue }
+                if m < cutoff && offsets[f.path] == nil { continue }
+                out.append((f.path, m))
+            }
+        }
+        return out.sorted { $0.1 > $1.1 }.map { $0.0 }
+    }
+}
+
+// MARK: - Claude Code & Claude Desktop (Cowork / Local Agent)
+
+final class ClaudeScanner {
+    private let tailer = FileTailer()
+    private let needle = Data("\"usage\"".utf8)
+
+    func scan(emit: ([UsageEvent]) -> Void) {
+        let roots = [
+            "~/.claude/projects",
+            "~/.config/claude/projects",
+            "~/Library/Application Support/Claude/local-agent-mode-sessions",
+            "~/Library/Application Support/Claude/claude-code-sessions",
+        ]
+        for path in tailer.files(in: roots) {
+            var events: [UsageEvent] = []
+            tailer.readNewLines(path) { line in
+                guard line.range(of: needle) != nil,
+                      let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                      let msg = obj["message"] as? [String: Any],
+                      let usage = msg["usage"] as? [String: Any],
+                      let model = msg["model"] as? String, model != "<synthetic>",
+                      let tsStr = (obj["timestamp"] as? String) ?? (obj["_audit_timestamp"] as? String),
+                      let ts = parseISODate(tsStr) else { return }
+                let mid = (msg["id"] as? String) ?? (obj["uuid"] as? String) ?? UUID().uuidString
+                let rid = (obj["requestId"] as? String) ?? ""
+                let cwTotal = int(usage["cache_creation_input_tokens"])
+                var cw1h = 0
+                if let cc = usage["cache_creation"] as? [String: Any] { cw1h = int(cc["ephemeral_1h_input_tokens"]) }
+                events.append(UsageEvent(
+                    key: "c:\(mid):\(rid)", ts: ts, provider: .claude, source: .cli, model: model,
+                    input: int(usage["input_tokens"]), output: int(usage["output_tokens"]),
+                    cacheRead: int(usage["cache_read_input_tokens"]),
+                    cacheWrite: max(cwTotal - cw1h, 0), cacheWrite1h: cw1h))
+            }
+            if !events.isEmpty { emit(events) }
+        }
+    }
+
+    /// Repli local : lit le dernier relevé de quota enregistré par Claude Desktop (utile si Chrome est fermé).
+    func readDesktopLimitsFallback(existing: ProviderLimits?) -> ProviderLimits? {
+        let path = ("~/Library/Application Support/Claude/plan-usage-history.json" as NSString).expandingTildeInPath
+        guard let data = FileManager.default.contents(atPath: path),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let samples = root["samples"] as? [[String: Any]],
+              let last = samples.last,
+              let tMs = (last["t"] as? NSNumber)?.doubleValue,
+              let u = last["u"] as? [String: Any] else { return nil }
+        let updated = Date(timeIntervalSince1970: tMs / 1000)
+        if let ex = existing, ex.updated >= updated { return nil }
+        var windows: [LimitWindow] = []
+        let now = Date()
+        let prev5hReset = existing?.windows.first(where: { $0.label.hasPrefix("Session 5") })?.resetsAt
+        let prev7dReset = existing?.windows.first(where: { $0.label == "Semaine" })?.resetsAt
+        if let fh = (u["fh"] as? NSNumber)?.doubleValue {
+            let r = (prev5hReset != nil && prev5hReset! > now) ? prev5hReset : nil
+            windows.append(LimitWindow(label: "Session 5 h", usedPercent: fh, resetsAt: r))
+        }
+        if let sd = (u["sd"] as? NSNumber)?.doubleValue {
+            let r = (prev7dReset != nil && prev7dReset! > now) ? prev7dReset : nil
+            windows.append(LimitWindow(label: "Semaine", usedPercent: sd, resetsAt: r))
+        }
+        guard !windows.isEmpty else { return nil }
+        return ProviderLimits(windows: windows, plan: existing?.plan, updated: updated, source: "desktop")
+    }
+}
+
+// MARK: - Codex CLI
+
+final class CodexScanner {
+    private let tailer = FileTailer()
+    private var models: [String: String] = [:]
+    private(set) var latestLimits: ProviderLimits?
+
+    func scan(emit: ([UsageEvent]) -> Void) {
+        let roots = ["~/.codex/sessions", "~/.codex/archived_sessions"]
+        for path in tailer.files(in: roots) {
+            var events: [UsageEvent] = []
+            tailer.readNewLines(path) { line in
+                guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
+                let type = obj["type"] as? String
+                let payload = obj["payload"] as? [String: Any]
+                if type == "turn_context", let m = payload?["model"] as? String { models[path] = m; return }
+                if type == "session_meta", let m = payload?["model"] as? String { models[path] = m }
+                guard type == "event_msg", let p = payload, (p["type"] as? String) == "token_count",
+                      let ts = (obj["timestamp"] as? String).flatMap(parseISODate) else { return }
+
+                if let rl = p["rate_limits"] as? [String: Any] { updateLimits(rl, ts: ts) }
+
+                guard let info = p["info"] as? [String: Any],
+                      let last = info["last_token_usage"] as? [String: Any] else { return }
+                let total = int((info["total_token_usage"] as? [String: Any])?["total_tokens"])
+                let cached = int(last["cached_input_tokens"])
+                let input = max(int(last["input_tokens"]) - cached, 0)
+                events.append(UsageEvent(
+                    key: "x:\(path):\(total)", ts: ts, provider: .openai, source: .cli,
+                    model: models[path] ?? "gpt-5-codex",
+                    input: input, output: int(last["output_tokens"]),
+                    cacheRead: cached, cacheWrite: 0, cacheWrite1h: 0))
+            }
+            if !events.isEmpty { emit(events) }
+        }
+    }
+
+    private func updateLimits(_ rl: [String: Any], ts: Date) {
+        var windows: [LimitWindow] = []
+        for key in ["primary", "secondary"] {
+            guard let w = rl[key] as? [String: Any], let used = (w["used_percent"] as? NSNumber)?.doubleValue else { continue }
+            let minutes = int(w["window_minutes"])
+            var reset: Date?
+            if let at = (w["resets_at"] as? NSNumber)?.doubleValue { reset = Date(timeIntervalSince1970: at) }
+            else if let inS = (w["resets_in_seconds"] as? NSNumber)?.doubleValue { reset = ts.addingTimeInterval(inS) }
+            windows.append(LimitWindow(label: windowLabel(minutes: minutes, fallback: key == "primary" ? "Session" : "Semaine"),
+                                       usedPercent: used, resetsAt: reset))
+        }
+        guard !windows.isEmpty else { return }
+        if latestLimits == nil || ts >= latestLimits!.updated {
+            latestLimits = ProviderLimits(windows: windows, plan: rl["plan_type"] as? String, updated: ts, source: "codex")
+        }
+    }
+}
+
+func windowLabel(minutes: Int, fallback: String) -> String {
+    switch minutes {
+    case 0: return fallback
+    case 1..<120: return "Session \(minutes) min"
+    case 120...(60 * 24): return "Session \(minutes / 60) h"
+    case (60 * 24 + 1)...(60 * 24 * 7): return minutes >= 60 * 24 * 7 ? "Semaine" : "\(minutes / 1440) jours"
+    default: return "Mois"
+    }
+}
+
+// MARK: - Gemini CLI
+
+final class GeminiScanner {
+    private var seen: [String: (Date, Int)] = [:]
+
+    func scan(maxAgeDays: Int = 40, emit: ([UsageEvent]) -> Void) {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: ("~/.gemini/tmp" as NSString).expandingTildeInPath)
+        let cutoff = Date().addingTimeInterval(-Double(maxAgeDays) * 86400)
+        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
+        for case let f as URL in en where f.pathExtension == "jsonl" || f.pathExtension == "json" {
+            let v = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let mdate = v?.contentModificationDate ?? .distantPast
+            if mdate < cutoff && seen[f.path] == nil { continue }
+            let sig = (mdate, v?.fileSize ?? 0)
+            if let s = seen[f.path], s == sig { continue }
+            seen[f.path] = sig
+            guard let data = try? Data(contentsOf: f) else { continue }
+            var events: [UsageEvent] = []
+            func visit(_ o: Any) {
+                if let d = o as? [String: Any] {
+                    if (d["type"] as? String) == "gemini", let t = d["tokens"] as? [String: Any],
+                       let id = d["id"] as? String, let ts = (d["timestamp"] as? String).flatMap(parseISODate) {
+                        let cached = int(t["cached"])
+                        events.append(UsageEvent(
+                            key: "g:\(id)", ts: ts, provider: .gemini, source: .cli,
+                            model: (d["model"] as? String) ?? "gemini-2.5-pro",
+                            input: max(int(t["input"]) - cached, 0),
+                            output: int(t["output"]) + int(t["thoughts"]) + int(t["tool"]),
+                            cacheRead: cached, cacheWrite: 0, cacheWrite1h: 0))
+                    }
+                    for v in d.values { visit(v) }
+                } else if let a = o as? [Any] {
+                    for v in a { visit(v) }
+                }
+            }
+            if f.pathExtension == "jsonl" {
+                for line in data.split(separator: 0x0A) where line.count > 2 {
+                    if let o = try? JSONSerialization.jsonObject(with: Data(line)) { visit(o) }
+                }
+            } else if let o = try? JSONSerialization.jsonObject(with: data) {
+                visit(o)
+            }
+            if !events.isEmpty { emit(events) }
+        }
+    }
+}
+
+// MARK: - Agrégation
+
+enum SnapshotBuilder {
+    static func build(events: [UsageEvent], webFactor: [Provider: Double] = [:], now: Date = Date()) -> Snapshot {
+        let pricing = PricingBook.shared
+        let cal = Calendar.current
+        let ranges = Period.allCases.map { ($0, $0.range(now: now)) }
+        var snap = Snapshot()
+        var perModel: [Period: [String: ModelStat]] = [:]
+        var daily: [Provider: [Date: Double]] = [:]
+        let dailyStart = cal.date(byAdding: .day, value: -29, to: cal.startOfDay(for: now))!
+
+        for e in events {
+            let cost = pricing.cost(of: e) * (e.source == .web ? (webFactor[e.provider] ?? 1) : 1)
+            for (period, (start, end)) in ranges where e.ts >= start && e.ts < end {
+                var s = snap.summaries[period, default: Summary()]
+                var ps = s.providers[e.provider, default: ProviderSummary()]
+                ps.totals.add(e)
+                ps.cost += cost
+                switch e.source {
+                case .cli, .ide: ps.cliCost += cost; ps.cliTokens += e.totalTokens
+                case .web: ps.webCost += cost; ps.webTokens += e.totalTokens
+                case .remote: ps.remoteCost += cost; ps.remoteTokens += e.totalTokens
+                }
+                if ps.last == nil || e.ts > ps.last! { ps.last = e.ts }
+                s.providers[e.provider] = ps
+                snap.summaries[period] = s
+
+                let mk = e.provider.rawValue + "|" + e.model
+                var ms = perModel[period, default: [:]][mk] ?? ModelStat(provider: e.provider, model: e.model)
+                ms.totals.add(e)
+                ms.cost += cost
+                perModel[period, default: [:]][mk] = ms
+            }
+            if e.ts >= dailyStart {
+                daily[e.provider, default: [:]][cal.startOfDay(for: e.ts), default: 0] += cost
+            }
+        }
+
+        for (period, models) in perModel {
+            for (_, ms) in models {
+                snap.summaries[period]?.providers[ms.provider]?.models.append(ms)
+            }
+            for p in Provider.allCases {
+                snap.summaries[period]?.providers[p]?.models.sort { $0.cost > $1.cost }
+            }
+        }
+        for p in Provider.allCases {
+            var arr: [DayCost] = []
+            for i in 0..<30 {
+                let d = cal.date(byAdding: .day, value: i, to: dailyStart)!
+                arr.append(DayCost(day: d, cost: daily[p]?[d] ?? 0))
+            }
+            snap.daily[p] = arr
+        }
+        for period in Period.allCases where snap.summaries[period] == nil { snap.summaries[period] = Summary() }
+        return snap
+    }
+}
