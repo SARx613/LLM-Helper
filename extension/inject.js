@@ -16,7 +16,8 @@
     claude: (u) => /\/chat_conversations\/[^/]+\/(completion|retry_completion)/.test(u)
       || /\/v1\/sessions(\/[^/]+\/events)?(\?|$)/.test(u)
       || /\/api\/organizations\/[^/]+\/(code|sessions|claude_code)\//.test(u),
-    openai: (u) => /\/backend-api\/(f\/)?conversation(\?|$)/.test(u),
+    openai: (u) => /\/backend-api\/(f\/)?conversation(\?|$)/.test(u)
+      || /\/backend-api\/wham\/tasks(\/[^/]+)?(\?|$)/.test(u),
     gemini: (u) => u.includes('StreamGenerate') || u.includes('GenerateContent'),
     mistral: (u) => /\/api\/chat(\/|\?|$)/.test(u) || u.includes('message.newChat') || u.includes('/api/trpc/message'),
   };

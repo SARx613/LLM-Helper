@@ -6,7 +6,23 @@ final class UsageStore: ObservableObject {
     @Published private(set) var snapshot = Snapshot.empty
     @Published private(set) var limits: [Provider: ProviderLimits] = [:]
     @Published private(set) var extensionLastSeen: Date?
+    @Published private(set) var extensionVersion: String?
     @Published private(set) var isScanning = true
+
+    /// Version de l'extension livrée avec cette version de l'app.
+    static let bundledExtensionVersion: String = {
+        let url = AppPaths.extensionDir.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: url),
+              let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let v = j["version"] as? String else { return "1.2.0" }
+        return v
+    }()
+
+    var extensionNeedsReload: Bool {
+        guard extensionLastSeen != nil else { return false }
+        guard let v = extensionVersion else { return true }   // v1.0.0 n'envoyait pas extVersion
+        return AppUpdater.isNewer(Self.bundledExtensionVersion, than: v)
+    }
     @Published var isRefreshing = false
     @Published private(set) var lastUpdate = Date()
     @Published private(set) var calibration = CalibrationStore()
@@ -122,7 +138,9 @@ final class UsageStore: ObservableObject {
                 case .web:
                     web += pricing.cost(of: e)
                 case .remote:
-                    break
+                    // Les sessions Claude Code Web / Codex Web synchronisées avec vrais tokens
+                    // comptent dans l'usage connu (évite tout double comptage avec le delta de quota).
+                    if e.inferredCost == nil { exact += pricing.cost(of: e) }
                 }
             }
             return (exact, web)
@@ -180,6 +198,7 @@ final class UsageStore: ObservableObject {
 
     func handleWeb(_ msg: [String: Any]) {
         guard let kind = msg["kind"] as? String else { return }
+        if let v = msg["extVersion"] as? String, !v.isEmpty { extensionVersion = v }
         switch kind {
         case "ping", "active":
             extensionLastSeen = Date()
@@ -202,17 +221,19 @@ final class UsageStore: ObservableObject {
         let tsMs = (m["ts"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970 * 1000
         var model = (m["model"] as? String) ?? ""
         if model.isEmpty { model = provider.defaultWebModel }
+        let src: Source = (m["source"] as? String) == "remote" ? .remote : .web
 
         let e: UsageEvent
         if let tok = m["tokens"] as? [String: Any] {
-            // Tokens exacts extraits directement du flux SSE (ex. Claude Code Web, AI Studio)
+            // Tokens exacts extraits directement du flux SSE ou de l'API sessions (Claude Code Web, AI Studio…)
             let inp = (tok["input"] as? NSNumber)?.intValue ?? 0
             let out = (tok["output"] as? NSNumber)?.intValue ?? 0
             let cr = (tok["cacheRead"] as? NSNumber)?.intValue ?? 0
             let cw = (tok["cacheWrite"] as? NSNumber)?.intValue ?? 0
+            let cw1h = (tok["cacheWrite1h"] as? NSNumber)?.intValue ?? 0
             e = UsageEvent(key: "w:" + id, ts: Date(timeIntervalSince1970: tsMs / 1000), provider: provider,
-                           source: .web, model: model, input: inp, output: out,
-                           cacheRead: cr, cacheWrite: cw, cacheWrite1h: 0, conv: convKey, ctx: nil)
+                           source: src, model: model, input: inp, output: out,
+                           cacheRead: cr, cacheWrite: cw, cacheWrite1h: cw1h, conv: convKey, ctx: nil)
         } else {
             let promptChars = (m["promptChars"] as? NSNumber)?.doubleValue ?? 0
             let responseChars = (m["responseChars"] as? NSNumber)?.doubleValue ?? 0
@@ -222,7 +243,7 @@ final class UsageStore: ObservableObject {
             let ctx = prev + newIn + out
             webContext[convKey] = ctx
             e = UsageEvent(key: "w:" + id, ts: Date(timeIntervalSince1970: tsMs / 1000), provider: provider,
-                           source: .web, model: model, input: newIn, output: out,
+                           source: src, model: model, input: newIn, output: out,
                            cacheRead: prev, cacheWrite: 0, cacheWrite1h: 0, conv: convKey, ctx: ctx)
         }
         events[e.key] = e

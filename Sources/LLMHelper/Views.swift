@@ -41,6 +41,8 @@ struct PopoverView: View {
                 }
                 if store.extensionLastSeen == nil || Date().timeIntervalSince(store.extensionLastSeen!) > 300 {
                     extensionBanner
+                } else if store.extensionNeedsReload {
+                    extensionReloadBanner
                 }
                 CostCard(period: $period)
                 AwakeCard()
@@ -155,6 +157,23 @@ struct PopoverView: View {
             }
             Spacer(minLength: 4)
             Button("Installer") { actions.installExtension() }
+                .controlSize(.small).buttonStyle(.borderedProminent).tint(.orange)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
+    }
+
+    private var extensionReloadBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Extension navigateur à recharger (v\(UsageStore.bundledExtensionVersion))")
+                    .font(.system(.caption, weight: .semibold))
+                Text("Clique sur « Ouvrir » puis sur l'icône ↻ de LLM Helper Bridge pour activer le suivi Claude Code Web & Codex Web.")
+                    .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button("Ouvrir") { actions.installExtension() }
                 .controlSize(.small).buttonStyle(.borderedProminent).tint(.orange)
         }
         .padding(10)

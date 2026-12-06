@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LLM Helper Bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Envoie à l'app LLM Helper (en local uniquement) l'usage de tes chats et sessions code web Claude, ChatGPT, Gemini, AI Studio et Mistral, et lit tes limites d'abonnement.",
   "permissions": [
     "alarms"
