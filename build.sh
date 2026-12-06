@@ -42,9 +42,11 @@ echo "✓ $APP (v${VERSION})"
 
 for arg in "$@"; do
   if [[ "$arg" == "--zip" ]]; then
-    rm -f dist/LLM-Helper.zip
+    rm -f dist/LLM-Helper.zip dist/LLM-Helper-Extension.zip
     (cd dist && ditto -c -k --keepParent "LLM Helper.app" "LLM-Helper.zip")
+    ditto -c -k --keepParent "extension" "dist/LLM-Helper-Extension.zip"
     echo "✓ dist/LLM-Helper.zip"
+    echo "✓ dist/LLM-Helper-Extension.zip"
   fi
   if [[ "$arg" == "--install" ]]; then
     pkill -x LLMHelper 2>/dev/null || true

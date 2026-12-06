@@ -22,7 +22,7 @@ git add -A
 git commit -m "Release v${VER}: ${NOTES}" || true
 git push origin main
 
-gh release create "v${VER}" dist/LLM-Helper.zip \
+gh release create "v${VER}" dist/LLM-Helper.zip dist/LLM-Helper-Extension.zip \
   --title "LLM Helper v${VER}" \
   --notes "${NOTES}"
 
