@@ -304,7 +304,9 @@ final class UsageStore: ObservableObject {
             if let e = try? decoder.decode(UsageEvent.self, from: Data(line)) { loaded.append(e) }
         }
         loaded.sort { $0.ts < $1.ts }
+        let hasDeduplicatedCCW = loaded.contains { $0.key.hasPrefix("w:ccw2:") }
         for e in loaded {
+            if hasDeduplicatedCCW && e.key.hasPrefix("w:ccw:") { continue }
             events[e.key] = e
             if trackContext, let c = e.conv, let x = e.ctx { webContext[c] = x }
         }

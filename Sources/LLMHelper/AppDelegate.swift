@@ -89,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var labelTimer: Timer?
     private var updateTimer: Timer?
     private var lastLabelSignature = ""
+    private var lastDayStart = Calendar.current.startOfDay(for: Date())
     private var showOnLaunch = false
 
     // Coordinateur de scan (garde les offsets incrémentaux et empêche les accès concurrents)
@@ -127,7 +128,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .sink { [weak self] _ in self?.updateCup() }
             .store(in: &cancellables)
         labelTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.updateLabel(); self?.updateCup() }
+            Task { @MainActor in
+                guard let self else { return }
+                let today = Calendar.current.startOfDay(for: Date())
+                if today != self.lastDayStart {
+                    self.lastDayStart = today
+                    self.store.forceRecompute()
+                }
+                self.updateLabel()
+                self.updateCup()
+            }
         }
         updateLabel()
         updateCup()
