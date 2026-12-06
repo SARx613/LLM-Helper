@@ -324,6 +324,36 @@ struct Card: View {
 
 // MARK: - Carte provider
 
+/// Logo vectoriel authentique Claude (soleil/astérisque à 11 rayons).
+struct ClaudeLogoView: View {
+    var size: CGFloat = 14
+    private static let rays: [(angle: Double, length: CGFloat)] = [
+        (0, 0.48), (33, 0.44), (66, 0.48), (98, 0.42), (130, 0.48),
+        (164, 0.44), (196, 0.48), (229, 0.43), (262, 0.48), (295, 0.44), (328, 0.46)
+    ]
+
+    var body: some View {
+        Canvas { ctx, sz in
+            let c = CGPoint(x: sz.width / 2, y: sz.height / 2)
+            let s = min(sz.width, sz.height)
+            let lw = max(1.15, s * 0.115)
+            for ray in Self.rays {
+                let rad = ray.angle * .pi / 180
+                let end = CGPoint(x: c.x + cos(rad) * s * ray.length,
+                                  y: c.y + sin(rad) * s * ray.length)
+                var p = Path()
+                p.move(to: c)
+                p.addLine(to: end)
+                ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: lw, lineCap: .round))
+            }
+            let dotR = s * 0.14
+            ctx.fill(Path(ellipseIn: CGRect(x: c.x - dotR, y: c.y - dotR, width: dotR * 2, height: dotR * 2)),
+                     with: .foreground)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 struct ProviderIcon: View {
     let provider: Provider
     var size: CGFloat = 30
@@ -332,9 +362,16 @@ struct ProviderIcon: View {
         RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
             .fill(provider.color.opacity(0.16))
             .frame(width: size, height: size)
-            .overlay(Image(systemName: provider.symbol)
-                .font(.system(size: size * 0.46, weight: .bold))
-                .foregroundStyle(provider.color))
+            .overlay {
+                if provider == .claude {
+                    ClaudeLogoView(size: size * 0.56)
+                        .foregroundStyle(provider.color)
+                } else {
+                    Image(systemName: provider.symbol)
+                        .font(.system(size: size * 0.46, weight: .bold))
+                        .foregroundStyle(provider.color)
+                }
+            }
     }
 }
 
@@ -846,13 +883,17 @@ struct MenuBadge: Identifiable {
 
 struct MenuBarLabel: View {
     let badges: [MenuBadge]
-    let cost: String
+    var cost: String? = nil
 
     var body: some View {
         HStack(spacing: 8) {
             ForEach(badges) { b in
                 HStack(spacing: 3) {
-                    Image(systemName: b.symbol).font(.system(size: 12, weight: .heavy))
+                    if b.id == Provider.claude.rawValue {
+                        ClaudeLogoView(size: 13.5)
+                    } else {
+                        Image(systemName: b.symbol).font(.system(size: 12, weight: .heavy))
+                    }
                     VStack(alignment: .leading, spacing: -1) {
                         ForEach(Array(b.lines.enumerated()), id: \.offset) { i, l in
                             HStack(spacing: 2) {
@@ -867,11 +908,13 @@ struct MenuBarLabel: View {
                 }
                 .fixedSize()
             }
-            if !badges.isEmpty {
-                RoundedRectangle(cornerRadius: 1).frame(width: 1.2, height: 13).opacity(0.35)
-                    .padding(.horizontal, -2)
+            if let cost, !cost.isEmpty {
+                if !badges.isEmpty {
+                    RoundedRectangle(cornerRadius: 1).frame(width: 1.2, height: 13).opacity(0.35)
+                        .padding(.horizontal, -2)
+                }
+                Text(cost).font(.system(size: 13, weight: .heavy, design: .rounded)).lineLimit(1).fixedSize()
             }
-            Text(cost).font(.system(size: 13, weight: .heavy, design: .rounded)).lineLimit(1).fixedSize()
         }
         .fixedSize()
         .foregroundStyle(.black)

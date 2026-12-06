@@ -415,17 +415,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for p in Provider.allCases {
             guard store.isConnected(p) else { continue }
             if let l = store.limits[p], !l.windows.isEmpty {
-                var rows: [(pct: Double, tag: String)] = l.windows.map { ($0.effectivePercent(), tag($0.label)) }
-                if l.windows.contains(where: { $0.group != nil }) {
-                    var order: [String] = [], worst: [String: Double] = [:]
-                    for w in l.windows {
-                        let g = w.group ?? w.label
-                        if worst[g] == nil { order.append(g) }
-                        worst[g] = max(worst[g] ?? 0, w.effectivePercent())
-                    }
-                    rows = order.map { (worst[$0] ?? 0, groupTag($0)) }
+                let sourceWindows: [LimitWindow]
+                if p == .gemini, l.windows.contains(where: { $0.group == "Gemini" }) {
+                    sourceWindows = l.windows.filter { $0.group == "Gemini" }
+                } else {
+                    sourceWindows = l.windows
                 }
-                if p != .claude, rows.contains(where: { $0.pct >= 0.5 }) { rows = rows.filter { $0.pct >= 0.5 } }
+                var rows: [(pct: Double, tag: String)] = sourceWindows.map { ($0.effectivePercent(), tag($0.label)) }
+                // Même ordre que Claude : 5h en haut, 7j en bas
+                rows.sort { a, b in
+                    let rank: (String) -> Int = { $0 == "5h" ? 0 : ($0 == "7j" ? 1 : 2) }
+                    return rank(a.tag) < rank(b.tag)
+                }
                 let shown = Array(rows.prefix(2))
                 badges.append(MenuBadge(id: p.rawValue, symbol: p.symbol,
                                         lines: shown.map { "\(Int($0.pct.rounded()))%" }, tags: shown.map { $0.tag }))
@@ -439,8 +440,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         tips.append("Total aujourd'hui : \(Fmt.cost(today.total))")
-        let label = MenuBarLabel(badges: badges, cost: Fmt.barCost(today.total))
-        let sig = badges.map { $0.id + $0.lines.joined() + $0.tags.joined() }.joined() + Fmt.barCost(today.total)
+        let label = MenuBarLabel(badges: badges, cost: badges.isEmpty ? Fmt.barCost(today.total) : nil)
+        let sig = badges.map { $0.id + $0.lines.joined() + $0.tags.joined() }.joined() + (badges.isEmpty ? Fmt.barCost(today.total) : "")
         guard sig != lastLabelSignature else { return }
         lastLabelSignature = sig
 
