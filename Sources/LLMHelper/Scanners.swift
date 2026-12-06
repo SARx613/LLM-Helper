@@ -375,7 +375,8 @@ enum SnapshotBuilder {
         let ranges = Period.allCases.map { ($0, $0.range(now: now)) }
         var snap = Snapshot()
         var perModel: [Period: [String: ModelStat]] = [:]
-        var daily: [Provider: [Date: Double]] = [:]
+        var dailyCost: [Provider: [Date: Double]] = [:]
+        var dailyTokens: [Provider: [Date: Int]] = [:]
         let dailyStart = cal.date(byAdding: .day, value: -29, to: cal.startOfDay(for: now))!
 
         for e in events {
@@ -401,7 +402,9 @@ enum SnapshotBuilder {
                 perModel[period, default: [:]][mk] = ms
             }
             if e.ts >= dailyStart {
-                daily[e.provider, default: [:]][cal.startOfDay(for: e.ts), default: 0] += cost
+                let d = cal.startOfDay(for: e.ts)
+                dailyCost[e.provider, default: [:]][d, default: 0] += cost
+                dailyTokens[e.provider, default: [:]][d, default: 0] += e.totalTokens
             }
         }
 
@@ -417,7 +420,7 @@ enum SnapshotBuilder {
             var arr: [DayCost] = []
             for i in 0..<30 {
                 let d = cal.date(byAdding: .day, value: i, to: dailyStart)!
-                arr.append(DayCost(day: d, cost: daily[p]?[d] ?? 0))
+                arr.append(DayCost(day: d, cost: dailyCost[p]?[d] ?? 0, tokens: dailyTokens[p]?[d] ?? 0))
             }
             snap.daily[p] = arr
         }

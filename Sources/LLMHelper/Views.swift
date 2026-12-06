@@ -197,28 +197,34 @@ struct PopoverView: View {
 struct CostCard: View {
     @EnvironmentObject var store: UsageStore
     @Binding var period: Period
+    @State private var showTokens = false
 
     private var summary: Summary { store.snapshot.summaries[period] ?? Summary() }
 
     private struct Slice: Identifiable {
         let provider: Provider
-        let cost: Double
+        let value: Double
         var id: String { provider.rawValue }
     }
 
     private var slices: [Slice] {
         Provider.allCases.compactMap { p in
-            let c = summary.providers[p]?.cost ?? 0
-            return c > 0 ? Slice(provider: p, cost: c) : nil
+            let v: Double = showTokens
+                ? Double(summary.providers[p]?.totals.all ?? 0)
+                : (summary.providers[p]?.cost ?? 0)
+            return v > 0 ? Slice(provider: p, value: v) : nil
         }
     }
 
     var body: some View {
         VStack(spacing: 14) {
             HStack(spacing: 5) {
-                Text("Coût équivalent API").font(.system(.subheadline, weight: .semibold))
+                Text(showTokens ? "Tokens consommés" : "Coût équivalent API")
+                    .font(.system(.subheadline, weight: .semibold))
                 Image(systemName: "info.circle").font(.caption).foregroundStyle(.tertiary)
-                    .help("Ce que coûteraient tes tokens facturés à l'usage via l'API.")
+                    .help(showTokens
+                          ? "Total des tokens (entrée, sortie et cache). Clique sur le rond pour revenir en $."
+                          : "Ce que coûteraient tes tokens facturés à l'usage via l'API. Clique sur le rond pour voir les tokens.")
                 Spacer()
             }
             PeriodPicker(period: $period)
@@ -226,14 +232,17 @@ struct CostCard: View {
                 donut
                 VStack(alignment: .leading, spacing: 9) {
                     ForEach(Provider.allCases.filter { store.isConnected($0) }) { p in
+                        let cost = summary.providers[p]?.cost ?? 0
+                        let toks = summary.providers[p]?.totals.all ?? 0
+                        let active = showTokens ? toks > 0 : cost > 0
                         HStack(spacing: 7) {
                             Circle().fill(p.color).frame(width: 8, height: 8)
                             Text(p.shortName).font(.system(.callout))
                             Spacer(minLength: 6)
-                            Text(Fmt.cost(summary.providers[p]?.cost ?? 0))
+                            Text(showTokens ? Fmt.tokens(toks) : Fmt.cost(cost))
                                 .font(.system(.callout, design: .rounded, weight: .medium))
                                 .monospacedDigit()
-                                .foregroundStyle((summary.providers[p]?.cost ?? 0) > 0 ? .primary : .tertiary)
+                                .foregroundStyle(active ? .primary : .tertiary)
                         }
                     }
                 }
@@ -249,23 +258,30 @@ struct CostCard: View {
                 Circle().stroke(Color.primary.opacity(0.08), lineWidth: 16)
             } else {
                 Chart(slices) { s in
-                    SectorMark(angle: .value("Coût", s.cost), innerRadius: .ratio(0.66), angularInset: 1.6)
+                    SectorMark(angle: .value(showTokens ? "Tokens" : "Coût", s.value), innerRadius: .ratio(0.66), angularInset: 1.6)
                         .cornerRadius(4)
                         .foregroundStyle(s.provider.color)
                 }
                 .chartLegend(.hidden)
             }
             VStack(spacing: 0) {
-                Text(Fmt.cost(summary.total))
+                Text(showTokens ? Fmt.tokens(summary.totalTokens) : Fmt.cost(summary.total))
                     .font(.system(size: 20, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .minimumScaleFactor(0.6)
-                Text("dollars").font(.system(size: 10)).foregroundStyle(.secondary)
+                Text(showTokens ? "tokens" : "dollars").font(.system(size: 10)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 16)
         }
         .frame(width: 128, height: 128)
-        .animation(.easeInOut(duration: 0.4), value: summary.total)
+        .contentShape(Circle())
+        .onTapGesture {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                showTokens.toggle()
+            }
+        }
+        .help("Cliquer pour basculer entre $ et tokens")
+        .animation(.easeInOut(duration: 0.35), value: showTokens ? Double(summary.totalTokens) : summary.total)
     }
 }
 
@@ -524,16 +540,9 @@ struct ProviderCard: View {
                 }
             }
 
-            // 14 derniers jours
+            // 14 derniers jours (avec survol $ + tokens par jour)
             if let days = store.snapshot.daily[provider]?.suffix(14), days.contains(where: { $0.cost > 0 }) {
-                Chart(Array(days)) { d in
-                    BarMark(x: .value("Jour", d.day, unit: .day), y: .value("Coût", d.cost))
-                        .foregroundStyle(provider.color.gradient)
-                        .cornerRadius(2)
-                }
-                .chartXAxis(.hidden)
-                .chartYAxis(.hidden)
-                .frame(height: 46)
+                DailyBarChart(days: Array(days), color: provider.color)
             }
 
             if let last = ps.last {
@@ -548,6 +557,78 @@ struct ProviderCard: View {
             Text(Fmt.tokens(value)).font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct DailyBarChart: View {
+    let days: [DayCost]
+    let color: Color
+    @State private var hoveredIndex: Int?
+
+    private static let dayFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.dateFormat = "d MMM"
+        return f
+    }()
+
+    var body: some View {
+        let maxCost = max(days.map(\.cost).max() ?? 0, 0.0001)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if let i = hoveredIndex, days.indices.contains(i) {
+                    let d = days[i]
+                    Text(Self.dayFmt.string(from: d.day))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(Fmt.cost(d.cost))
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(color)
+                    Text("· \(Fmt.tokens(d.tokens)) tok.")
+                        .font(.system(size: 10))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("14 derniers jours")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                }
+            }
+            .frame(height: 14)
+
+            GeometryReader { geo in
+                let count = max(days.count, 1)
+                let spacing: CGFloat = 3
+                let barW = max((geo.size.width - spacing * CGFloat(count - 1)) / CGFloat(count), 4)
+                HStack(alignment: .bottom, spacing: spacing) {
+                    ForEach(Array(days.enumerated()), id: \.element.id) { idx, d in
+                        let ratio = d.cost / maxCost
+                        let h = d.cost > 0 ? max(geo.size.height * ratio, 4) : 2
+                        let isHovered = hoveredIndex == idx
+                        let dim = hoveredIndex != nil && !isHovered
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(d.cost > 0 ? AnyShapeStyle(color.gradient) : AnyShapeStyle(Color.primary.opacity(0.08)))
+                            .opacity(dim ? 0.35 : 1.0)
+                            .frame(width: barW, height: h)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        let idx = Int(loc.x / (geo.size.width / CGFloat(count)))
+                        hoveredIndex = min(max(idx, 0), count - 1)
+                    case .ended:
+                        hoveredIndex = nil
+                    }
+                }
+            }
+            .frame(height: 46)
+        }
     }
 }
 

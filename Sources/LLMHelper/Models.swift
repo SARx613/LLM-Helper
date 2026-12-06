@@ -164,11 +164,13 @@ struct ProviderSummary {
 struct Summary {
     var providers: [Provider: ProviderSummary] = [:]
     var total: Double { providers.values.reduce(0) { $0 + $1.cost } }
+    var totalTokens: Int { providers.values.reduce(0) { $0 + $1.totals.all } }
 }
 
 struct DayCost: Identifiable {
     let day: Date
     let cost: Double
+    let tokens: Int
     var id: Date { day }
 }
 
