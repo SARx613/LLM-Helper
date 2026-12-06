@@ -6,6 +6,8 @@ import Charts
 @MainActor
 final class AppActions: ObservableObject {
     var installExtension: () -> Void = {}
+    var saveClaudeCookie: (String) async -> Result<ProviderLimits, Error> = { _ in .failure(ClaudeCookieError.invalidResponse) }
+    var clearClaudeCookie: () -> Void = {}
     var openDataFolder: () -> Void = {}
     var toggleLaunchAtLogin: () -> Void = {}
     var isLaunchAtLogin: () -> Bool = { false }
@@ -31,6 +33,7 @@ struct PopoverView: View {
     @State private var period: Period = .today
     @State private var expanded: Set<Provider> = []
     @State private var contentHeight: CGFloat = 600
+    @State private var showCookieSetup = false
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -41,9 +44,11 @@ struct PopoverView: View {
                 } else if let msg = updater.statusMessage ?? updater.errorMessage {
                     updateInfoBanner(msg, isError: updater.errorMessage != nil)
                 }
-                if store.extensionLastSeen == nil || Date().timeIntervalSince(store.extensionLastSeen!) > 300 {
+                if showCookieSetup {
+                    ClaudeCookieSetupCard(isPresented: $showCookieSetup)
+                } else if !store.hasClaudeCookie && (store.extensionLastSeen == nil || Date().timeIntervalSince(store.extensionLastSeen!) > 300) {
                     extensionBanner
-                } else if store.extensionNeedsReload {
+                } else if !store.hasClaudeCookie && store.extensionNeedsReload {
                     extensionReloadBanner
                 }
                 CostCard(period: $period)
@@ -99,6 +104,9 @@ struct PopoverView: View {
                 Divider()
                 Button(actions.isLaunchAtLogin() ? "✓ Lancer au démarrage" : "Lancer au démarrage") { actions.toggleLaunchAtLogin() }
                 Button(actions.isNotificationsEnabled() ? "✓ Alertes de quota" : "Alertes de quota") { actions.toggleNotifications() }
+                Button(store.hasClaudeCookie ? "✓ Cookie Claude (quotas live)…" : "Cookie Claude (quotas live)…") {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { showCookieSetup.toggle() }
+                }
                 Button("Extension navigateur…") { actions.installExtension() }
                 Button("Ouvrir le dossier de données") { actions.openDataFolder() }
                 Divider()
@@ -152,15 +160,17 @@ struct PopoverView: View {
 
     private var extensionBanner: some View {
         HStack(spacing: 10) {
-            Image(systemName: "puzzlepiece.extension.fill").foregroundStyle(.orange)
+            ClaudeLogoView(size: 16).foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Extension navigateur non connectée").font(.system(.caption, weight: .semibold))
-                Text("« Installer » ouvre chrome://extensions et copie le chemin. Là : Mode développeur → Charger l'extension non empaquetée → ⇧⌘G, ⌘V, Entrée → Sélectionner.")
+                Text("Quotas Claude en direct (sans extension)").font(.system(.caption, weight: .semibold))
+                Text("Colle une seule fois ton cookie claude.ai pour suivre 5h / 7j en continu. Gemini est déjà connecté via Antigravity.")
                     .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
-            Button("Installer") { actions.installExtension() }
-                .controlSize(.small).buttonStyle(.borderedProminent).tint(.orange)
+            Button("Configurer") {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { showCookieSetup = true }
+            }
+            .controlSize(.small).buttonStyle(.borderedProminent).tint(.orange)
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
@@ -324,6 +334,36 @@ struct Card: View {
 
 // MARK: - Carte provider
 
+/// Logo vectoriel authentique Claude (soleil/astérisque à 11 rayons).
+struct ClaudeLogoView: View {
+    var size: CGFloat = 14
+    private static let rays: [(angle: Double, length: CGFloat)] = [
+        (0, 0.48), (33, 0.44), (66, 0.48), (98, 0.42), (130, 0.48),
+        (164, 0.44), (196, 0.48), (229, 0.43), (262, 0.48), (295, 0.44), (328, 0.46)
+    ]
+
+    var body: some View {
+        Canvas { ctx, sz in
+            let c = CGPoint(x: sz.width / 2, y: sz.height / 2)
+            let s = min(sz.width, sz.height)
+            let lw = max(1.15, s * 0.115)
+            for ray in Self.rays {
+                let rad = ray.angle * .pi / 180
+                let end = CGPoint(x: c.x + cos(rad) * s * ray.length,
+                                  y: c.y + sin(rad) * s * ray.length)
+                var p = Path()
+                p.move(to: c)
+                p.addLine(to: end)
+                ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: lw, lineCap: .round))
+            }
+            let dotR = s * 0.14
+            ctx.fill(Path(ellipseIn: CGRect(x: c.x - dotR, y: c.y - dotR, width: dotR * 2, height: dotR * 2)),
+                     with: .foreground)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 struct ProviderIcon: View {
     let provider: Provider
     var size: CGFloat = 30
@@ -332,9 +372,16 @@ struct ProviderIcon: View {
         RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
             .fill(provider.color.opacity(0.16))
             .frame(width: size, height: size)
-            .overlay(Image(systemName: provider.symbol)
-                .font(.system(size: size * 0.46, weight: .bold))
-                .foregroundStyle(provider.color))
+            .overlay {
+                if provider == .claude {
+                    ClaudeLogoView(size: size * 0.56)
+                        .foregroundStyle(provider.color)
+                } else {
+                    Image(systemName: provider.symbol)
+                        .font(.system(size: size * 0.46, weight: .bold))
+                        .foregroundStyle(provider.color)
+                }
+            }
     }
 }
 
@@ -835,6 +882,132 @@ struct AwakeCard: View {
     }
 }
 
+// MARK: - Configuration Cookie Claude
+
+struct ClaudeCookieSetupCard: View {
+    @EnvironmentObject var store: UsageStore
+    @EnvironmentObject var actions: AppActions
+    @Binding var isPresented: Bool
+    @State private var cookieInput: String = ""
+    @State private var isTesting = false
+    @State private var feedback: (text: String, isError: Bool)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                ClaudeLogoView(size: 14).foregroundStyle(Provider.claude.color)
+                Text("Quotas Claude en direct (Cookie)")
+                    .font(.system(.caption, weight: .semibold))
+                Spacer()
+                Button {
+                    withAnimation { isPresented = false }
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("1. Ouvre la page Usage sur claude.ai")
+                Text("2. Ouvre DevTools (⌥⌘I) → onglet Réseau (Network)")
+                Text("3. Rafraîchis la page et clique sur la requête « usage »")
+                Text("4. Copie la valeur de l'en-tête « Cookie » (ou sessionKey=…) et colle-la ci-dessous")
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                if let url = URL(string: "https://claude.ai/settings/usage") {
+                    NSWorkspace.shared.open(url)
+                }
+            } label: {
+                Label("Ouvrir claude.ai/settings/usage", systemImage: "arrow.up.right.square")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            HStack(spacing: 6) {
+                SecureField("Colle ici ton Cookie ou sessionKey=sk-ant-…", text: $cookieInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Button("Coller") {
+                    if let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty {
+                        cookieInput = clip
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+            }
+
+            if let fb = feedback {
+                HStack(spacing: 6) {
+                    Image(systemName: fb.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(fb.isError ? .red : .green)
+                    Text(fb.text).font(.caption2).foregroundStyle(fb.isError ? .red : .green)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    let raw = cookieInput
+                    isTesting = true
+                    feedback = nil
+                    Task {
+                        let res = await actions.saveClaudeCookie(raw)
+                        await MainActor.run {
+                            isTesting = false
+                            switch res {
+                            case .success(let l):
+                                let summary = l.windows.prefix(2).map { "\($0.label): \(Int($0.effectivePercent().rounded()))%" }.joined(separator: " · ")
+                                feedback = ("Connecté ! \(summary)", false)
+                                cookieInput = ""
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                    withAnimation { isPresented = false }
+                                }
+                            case .failure(let err):
+                                feedback = (err.localizedDescription, true)
+                            }
+                        }
+                    }
+                } label: {
+                    if isTesting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Enregistrer & tester")
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .disabled(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
+
+                if store.hasClaudeCookie {
+                    Button("Effacer", role: .destructive) {
+                        actions.clearClaudeCookie()
+                        cookieInput = ""
+                        feedback = ("Cookie supprimé.", false)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                }
+
+                Spacer()
+                Text("Gemini : auto via Antigravity ✓")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Provider.claude.color.opacity(0.35)))
+        )
+    }
+}
+
 // MARK: - Étiquette de la barre de menus
 
 struct MenuBadge: Identifiable {
@@ -846,13 +1019,17 @@ struct MenuBadge: Identifiable {
 
 struct MenuBarLabel: View {
     let badges: [MenuBadge]
-    let cost: String
+    var cost: String? = nil
 
     var body: some View {
         HStack(spacing: 8) {
             ForEach(badges) { b in
                 HStack(spacing: 3) {
-                    Image(systemName: b.symbol).font(.system(size: 12, weight: .heavy))
+                    if b.id == Provider.claude.rawValue {
+                        ClaudeLogoView(size: 13.5)
+                    } else {
+                        Image(systemName: b.symbol).font(.system(size: 12, weight: .heavy))
+                    }
                     VStack(alignment: .leading, spacing: -1) {
                         ForEach(Array(b.lines.enumerated()), id: \.offset) { i, l in
                             HStack(spacing: 2) {
@@ -867,11 +1044,13 @@ struct MenuBarLabel: View {
                 }
                 .fixedSize()
             }
-            if !badges.isEmpty {
-                RoundedRectangle(cornerRadius: 1).frame(width: 1.2, height: 13).opacity(0.35)
-                    .padding(.horizontal, -2)
+            if let cost, !cost.isEmpty {
+                if !badges.isEmpty {
+                    RoundedRectangle(cornerRadius: 1).frame(width: 1.2, height: 13).opacity(0.35)
+                        .padding(.horizontal, -2)
+                }
+                Text(cost).font(.system(size: 13, weight: .heavy, design: .rounded)).lineLimit(1).fixedSize()
             }
-            Text(cost).font(.system(size: 13, weight: .heavy, design: .rounded)).lineLimit(1).fixedSize()
         }
         .fixedSize()
         .foregroundStyle(.black)

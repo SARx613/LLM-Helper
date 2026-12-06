@@ -12,32 +12,59 @@ private actor ScanCoordinator {
     private let agy = AntigravityScanner()
     private let extra = ExtraToolsScanner()
     private let agyReader = AntigravityReader()
+    private let claudeCookie = ClaudeCookieReader()
 
-    func run(fetchLimits: Bool, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> (codex: ProviderLimits?, gemini: ProviderLimits?, desktopClaude: ProviderLimits?) {
+    func testClaudeCookie() async throws -> ProviderLimits {
+        await claudeCookie.invalidateCache()
+        return try await claudeCookie.fetchLimitsThrowing()
+    }
+
+    func invalidateClaudeCookie() async {
+        await claudeCookie.invalidateCache()
+    }
+
+    func run(fetchLimits: Bool, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> (codex: ProviderLimits?, gemini: ProviderLimits?, claude: ProviderLimits?) {
         nonisolated(unsafe) let c = claude
         nonisolated(unsafe) let x = codex
         nonisolated(unsafe) let g = gemini
         nonisolated(unsafe) let a = agy
         nonisolated(unsafe) let e = extra
         let reader = agyReader
+        let cookieReader = claudeCookie
 
         var geminiLimits: ProviderLimits?
-        await withTaskGroup(of: ProviderLimits?.self) { group in
+        var cookieClaudeLimits: ProviderLimits?
+        await withTaskGroup(of: (Provider, ProviderLimits)?.self) { group in
             group.addTask { c.scan(emit: emit); return nil }
             group.addTask { x.scan(emit: emit); return nil }
             group.addTask { g.scan(emit: emit); return nil }
             group.addTask { a.scan(emit: emit); return nil }
             group.addTask { e.scan(emit: emit); return nil }
             if fetchLimits {
-                group.addTask { await reader.fetchLimits() }
+                group.addTask {
+                    if let r = await reader.fetchLimits() { return (.gemini, r) }
+                    return nil
+                }
+                group.addTask {
+                    if let r = await cookieReader.fetchLimits() { return (.claude, r) }
+                    return nil
+                }
             }
             for await res in group {
-                if let r = res { geminiLimits = r }
+                if let (p, r) = res {
+                    if p == .gemini { geminiLimits = r }
+                    if p == .claude { cookieClaudeLimits = r }
+                }
             }
         }
         ScanCache.shared.flushIfNeeded()
-        let desktopClaude = fetchLimits ? claude.readDesktopLimitsFallback(existing: existingClaudeLimits) : nil
-        return (codex.latestLimits, geminiLimits, desktopClaude)
+        let finalClaude: ProviderLimits?
+        if let cc = cookieClaudeLimits {
+            finalClaude = cc
+        } else {
+            finalClaude = fetchLimits ? claude.readDesktopLimitsFallback(existing: existingClaudeLimits) : nil
+        }
+        return (codex.latestLimits, geminiLimits, finalClaude)
     }
 }
 
@@ -69,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         showOnLaunch = CommandLine.arguments.contains("--show")
+        setupMainMenu()
         setupActions()
         installExtensionFiles()
         setupCupItem()      // créée en premier = placée à droite
@@ -117,6 +145,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Setup
 
+    /// Menu Édition minimal pour que ⌘C / ⌘V / ⌘X / ⌘A fonctionnent dans les champs texte (app sans storyboard).
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Édition")
+        editMenu.addItem(withTitle: "Couper", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copier", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Coller", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Tout sélectionner", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
     private func setupActions() {
         actions.quit = { NSApp.terminate(nil) }
         actions.refresh = { [weak self] in self?.triggerFullRefresh() }
@@ -136,6 +182,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.store.forceRecompute()
         }
         actions.installExtension = { [weak self] in self?.openExtensionInstall() }
+        actions.saveClaudeCookie = { [weak self] raw in
+            guard let self else { return .failure(ClaudeCookieError.invalidResponse) }
+            ClaudeCookieStore.save(raw)
+            self.store.hasClaudeCookie = ClaudeCookieStore.isConfigured
+            do {
+                let limits = try await self.scanner.testClaudeCookie()
+                self.store.setLimits(.claude, limits)
+                self.updateLabel()
+                return .success(limits)
+            } catch {
+                return .failure(error)
+            }
+        }
+        actions.clearClaudeCookie = { [weak self] in
+            guard let self else { return }
+            ClaudeCookieStore.clear()
+            self.store.hasClaudeCookie = false
+            Task { await self.scanner.invalidateClaudeCookie() }
+        }
     }
 
     private func setupStatusItem() {
@@ -264,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         await MainActor.run {
             if let l = res.codex { store.setLimits(.openai, l) }
             if let l = res.gemini { store.setLimits(.gemini, l) }
-            if let l = res.desktopClaude { store.setLimits(.claude, l) }
+            if let l = res.claude { store.setLimits(.claude, l) }
         }
     }
 
@@ -349,6 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let b = statusItem.button else { return }
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
+        popover.contentViewController?.view.window?.makeKey()
         installPopoverMonitors()
     }
 
@@ -415,17 +481,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for p in Provider.allCases {
             guard store.isConnected(p) else { continue }
             if let l = store.limits[p], !l.windows.isEmpty {
-                var rows: [(pct: Double, tag: String)] = l.windows.map { ($0.effectivePercent(), tag($0.label)) }
-                if l.windows.contains(where: { $0.group != nil }) {
-                    var order: [String] = [], worst: [String: Double] = [:]
-                    for w in l.windows {
-                        let g = w.group ?? w.label
-                        if worst[g] == nil { order.append(g) }
-                        worst[g] = max(worst[g] ?? 0, w.effectivePercent())
-                    }
-                    rows = order.map { (worst[$0] ?? 0, groupTag($0)) }
+                let sourceWindows: [LimitWindow]
+                if p == .gemini, l.windows.contains(where: { $0.group == "Gemini" }) {
+                    sourceWindows = l.windows.filter { $0.group == "Gemini" }
+                } else {
+                    sourceWindows = l.windows
                 }
-                if p != .claude, rows.contains(where: { $0.pct >= 0.5 }) { rows = rows.filter { $0.pct >= 0.5 } }
+                var rows: [(pct: Double, tag: String)] = sourceWindows.map { ($0.effectivePercent(), tag($0.label)) }
+                // Même ordre que Claude : 5h en haut, 7j en bas
+                rows.sort { a, b in
+                    let rank: (String) -> Int = { $0 == "5h" ? 0 : ($0 == "7j" ? 1 : 2) }
+                    return rank(a.tag) < rank(b.tag)
+                }
                 let shown = Array(rows.prefix(2))
                 badges.append(MenuBadge(id: p.rawValue, symbol: p.symbol,
                                         lines: shown.map { "\(Int($0.pct.rounded()))%" }, tags: shown.map { $0.tag }))
@@ -439,8 +506,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         tips.append("Total aujourd'hui : \(Fmt.cost(today.total))")
-        let label = MenuBarLabel(badges: badges, cost: Fmt.barCost(today.total))
-        let sig = badges.map { $0.id + $0.lines.joined() + $0.tags.joined() }.joined() + Fmt.barCost(today.total)
+        let label = MenuBarLabel(badges: badges, cost: badges.isEmpty ? Fmt.barCost(today.total) : nil)
+        let sig = badges.map { $0.id + $0.lines.joined() + $0.tags.joined() }.joined() + (badges.isEmpty ? Fmt.barCost(today.total) : "")
         guard sig != lastLabelSignature else { return }
         lastLabelSignature = sig
 

@@ -7,6 +7,7 @@ final class UsageStore: ObservableObject {
     @Published private(set) var limits: [Provider: ProviderLimits] = [:]
     @Published private(set) var extensionLastSeen: Date?
     @Published private(set) var extensionVersion: String?
+    @Published var hasClaudeCookie: Bool = ClaudeCookieStore.isConfigured
     @Published private(set) var isScanning = true
 
     /// Version de l'extension livrée avec cette version de l'app.

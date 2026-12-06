@@ -52,14 +52,18 @@ final class PricingBook: @unchecked Sendable {
     // MARK: - Chargement
 
     private func loadLocal() {
-        if let data = try? Data(contentsOf: AppPaths.litellm) { parseLiteLLM(data) }
-        if let data = try? Data(contentsOf: Self.supplementURL) { parseSupplement(data) }
+        var newTable: [String: Rates] = [:]
+        var newAliases: [(NSRegularExpression, String)] = []
+        if let data = try? Data(contentsOf: AppPaths.litellm) { parseLiteLLM(data, into: &newTable) }
+        if let data = try? Data(contentsOf: Self.supplementURL) { parseSupplement(data, table: &newTable, aliases: &newAliases) }
+        lock.lock()
+        table = newTable
+        aliases = newAliases
+        memo.removeAll()
+        lock.unlock()
     }
 
     func reloadFromDisk() {
-        lock.lock()
-        table.removeAll(); aliases.removeAll(); memo.removeAll()
-        lock.unlock()
         loadLocal()
     }
 
@@ -71,9 +75,8 @@ final class PricingBook: @unchecked Sendable {
         return 3
     }
 
-    private func parseLiteLLM(_ data: Data) {
+    private func parseLiteLLM(_ data: Data, into local: inout [String: Rates]) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        var local: [String: Rates] = [:]
         var barePriority: [String: Int] = [:]
         for (key, value) in root {
             guard let d = value as? [String: Any],
@@ -100,14 +103,10 @@ final class PricingBook: @unchecked Sendable {
                 }
             }
         }
-        lock.lock()
-        for (k, v) in local { table[k] = v }
-        lock.unlock()
     }
 
-    private func parseSupplement(_ data: Data) {
+    private func parseSupplement(_ data: Data, table: inout [String: Rates], aliases: inout [(NSRegularExpression, String)]) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        lock.lock(); defer { lock.unlock() }
         if let pricing = root["pricing"] as? [String: Any] {
             for (name, v) in pricing {
                 guard let d = v as? [String: Any],
