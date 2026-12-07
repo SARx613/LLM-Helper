@@ -101,7 +101,7 @@ final class UsageStore: ObservableObject {
             if let w = l.windows.first(where: { $0.group == "Gemini" && $0.label.contains("5 h") }) {
                 return (w, 5 * 3600)
             }
-            if let w = l.windows.first(where: { $0.group == "Gemini" && $0.label.contains("semaine") }) {
+            if let w = l.windows.first(where: { $0.group == "Gemini" && $0.label.lowercased().contains("semaine") }) {
                 return (w, 7 * 86400)
             }
             return nil
