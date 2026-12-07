@@ -44,11 +44,12 @@ struct PopoverView: View {
                 } else if let msg = updater.statusMessage ?? updater.errorMessage {
                     updateInfoBanner(msg, isError: updater.errorMessage != nil)
                 }
+                let hasClaudeLive = store.hasClaudeCookie || store.limits[.claude]?.source == "oauth"
                 if showCookieSetup {
                     ClaudeCookieSetupCard(isPresented: $showCookieSetup)
-                } else if !store.hasClaudeCookie && (store.extensionLastSeen == nil || Date().timeIntervalSince(store.extensionLastSeen!) > 300) {
+                } else if !hasClaudeLive && (store.extensionLastSeen == nil || Date().timeIntervalSince(store.extensionLastSeen!) > 300) {
                     extensionBanner
-                } else if !store.hasClaudeCookie && store.extensionNeedsReload {
+                } else if !hasClaudeLive && store.extensionNeedsReload {
                     extensionReloadBanner
                 }
                 CostCard(period: $period)
