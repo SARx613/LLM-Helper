@@ -10,6 +10,25 @@ enum AwakeMode: String, Codable {
     var icon: String { self == .caffeine ? "cup.and.saucer.fill" : "laptopcomputer" }
 }
 
+/// Sérialise tous les appels `pmset -a disablesleep` pour éviter toute course critique
+/// lors d'un enchaînement rapide arrêt → redémarrage.
+private actor PmsetQueue {
+    func setSleepDisabled(_ enabled: Bool) -> (ok: Bool, actual: Bool) {
+        let target = enabled ? 1 : 0
+        var ok = AwakeManager.runPmset(target)
+        var actual = AwakeManager.readSleepDisabled()
+        if actual != enabled {
+            ok = AwakeManager.runPmset(target)
+            actual = AwakeManager.readSleepDisabled()
+        }
+        return (ok && actual == enabled, actual)
+    }
+
+    func readState() -> (disabled: Bool, ready: Bool) {
+        (AwakeManager.readSleepDisabled(), AwakeManager.checkHelper())
+    }
+}
+
 @MainActor
 final class AwakeManager: ObservableObject {
     @Published private(set) var mode: AwakeMode?
@@ -26,6 +45,8 @@ final class AwakeManager: ObservableObject {
     private var timer: Timer?
     private var tickCount = 0
     private let defaults = UserDefaults.standard
+    private let pmsetQueue = PmsetQueue()
+    private var pmsetGeneration = 0
 
     var isActive: Bool { mode != nil }
     /// Mode capot fermé actif sans qu'il vienne de nous (ex. ancien `awake-on` dans le terminal).
@@ -51,25 +72,18 @@ final class AwakeManager: ObservableObject {
 
         switch newMode {
         case .caffeine:
-            if wasLid { Task.detached { _ = AwakeManager.runPmset(0) } }
-            createAssertions()
+            if wasLid { applySleepDisabled(false) }
+            createAssertions(preventSystemSleep: false)
             commit(newMode, start: now, end: end)
         case .lid:
             guard lidHelperReady else {
                 errorMessage = "Configuration unique requise pour le mode capot fermé."
                 return
             }
-            // Pendant que le capot est fermé, on garde aussi le Mac éveillé côté système.
-            createAssertions()
+            // Pendant que le capot est fermé, on empêche la veille système (idle + forcée).
+            createAssertions(preventSystemSleep: true)
             commit(newMode, start: now, end: end)
-            Task {
-                let ok = await Task.detached { AwakeManager.runPmset(1) }.value
-                if !ok {
-                    self.errorMessage = "Impossible d'activer le mode capot fermé (droits sudo)."
-                    self.stop()
-                }
-                self.refreshSystemState()
-            }
+            applySleepDisabled(true, revertOnFailure: true)
         }
     }
 
@@ -85,19 +99,35 @@ final class AwakeManager: ObservableObject {
         mode = nil; startDate = nil; endDate = nil
         persist()
         if wasLid {
-            Task {
-                _ = await Task.detached { AwakeManager.runPmset(0) }.value
-                self.refreshSystemState()
-            }
+            applySleepDisabled(false)
         }
     }
 
     /// Désactive un `SleepDisabled 1` laissé par ailleurs (remplace `awake-off`).
     func disableExternalLid() {
+        pmsetGeneration += 1
+        let gen = pmsetGeneration
         Task {
-            let ok = await Task.detached { AwakeManager.runPmset(0) }.value
-            if !ok { self.errorMessage = "Configure d'abord le mode capot fermé (une seule fois)." }
-            self.refreshSystemState()
+            let res = await pmsetQueue.setSleepDisabled(false)
+            guard gen == self.pmsetGeneration else { return }
+            self.systemSleepDisabled = res.actual
+            if !res.ok { self.errorMessage = "Configure d'abord le mode capot fermé (une seule fois)." }
+        }
+    }
+
+    private func applySleepDisabled(_ enabled: Bool, revertOnFailure: Bool = false) {
+        pmsetGeneration += 1
+        let gen = pmsetGeneration
+        Task {
+            let res = await pmsetQueue.setSleepDisabled(enabled)
+            guard gen == self.pmsetGeneration else { return }
+            self.systemSleepDisabled = res.actual
+            if revertOnFailure && !res.ok {
+                self.errorMessage = "Impossible d'activer le mode capot fermé (droits sudo)."
+                self.releaseAssertions()
+                self.mode = nil; self.startDate = nil; self.endDate = nil
+                self.persist()
+            }
         }
     }
 
@@ -114,9 +144,10 @@ final class AwakeManager: ObservableObject {
         persist()
     }
 
-    private func createAssertions() {
+    private func createAssertions(preventSystemSleep: Bool) {
         var types = [kIOPMAssertionTypePreventUserIdleSystemSleep as String]
-        if keepDisplayOn { types.append(kIOPMAssertionTypePreventUserIdleDisplaySleep as String) }
+        if preventSystemSleep { types.append(kIOPMAssertionTypePreventSystemSleep as String) }
+        if keepDisplayOn && !preventSystemSleep { types.append(kIOPMAssertionTypePreventUserIdleDisplaySleep as String) }
         for t in types {
             var id = IOPMAssertionID(0)
             let r = IOPMAssertionCreateWithName(t as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -138,9 +169,9 @@ final class AwakeManager: ObservableObject {
 
     func refreshSystemState() {
         Task {
-            let (disabled, ready) = await Task.detached { (AwakeManager.readSleepDisabled(), AwakeManager.checkHelper()) }.value
-            self.systemSleepDisabled = disabled
-            self.lidHelperReady = ready
+            let state = await pmsetQueue.readState()
+            self.systemSleepDisabled = state.disabled
+            self.lidHelperReady = state.ready
         }
     }
 
@@ -162,14 +193,15 @@ final class AwakeManager: ObservableObject {
         let end = defaults.object(forKey: "awake.end") as? Double
         let start = defaults.object(forKey: "awake.start") as? Double
         if let end, Date(timeIntervalSince1970: end) <= Date() {
-            if m == .lid { Task.detached { _ = AwakeManager.runPmset(0) } }
+            if m == .lid { applySleepDisabled(false) }
             persistClear()
             return
         }
-        createAssertions()
+        createAssertions(preventSystemSleep: m == .lid)
         mode = m
         startDate = start.map { Date(timeIntervalSince1970: $0) } ?? Date()
         endDate = end.map { Date(timeIntervalSince1970: $0) }
+        if m == .lid { applySleepDisabled(true, revertOnFailure: true) }
     }
 
     private func persistClear() {

@@ -69,11 +69,25 @@ final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable
             var name = (g["displayName"] as? String) ?? "Modèles"
             name = name.replacingOccurrences(of: " Models", with: "").replacingOccurrences(of: " models", with: "")
                 .replacingOccurrences(of: " and ", with: " & ")
-            for b in (g["buckets"] as? [[String: Any]]) ?? [] {
+            let isGemini = name == "Gemini"
+            let rawBuckets = (g["buckets"] as? [[String: Any]]) ?? []
+            // Même ordre que Claude : 5 h en premier, semaine ensuite.
+            let sortedBuckets = rawBuckets.sorted { a, b in
+                let aWeekly = (a["window"] as? String) == "weekly"
+                let bWeekly = (b["window"] as? String) == "weekly"
+                return !aWeekly && bWeekly
+            }
+            for b in sortedBuckets {
                 if (b["disabled"] as? Bool) == true { continue }   // ex. limite 5 h inactive quand la limite hebdo est atteinte
                 guard let rem = (b["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
-                let kind = (b["window"] as? String) == "weekly" ? "semaine" : "5 h"
-                windows.append(LimitWindow(label: "\(name) · \(kind)", usedPercent: (1 - rem) * 100,
+                let isWeekly = (b["window"] as? String) == "weekly"
+                let label: String
+                if isGemini {
+                    label = isWeekly ? "Semaine" : "Session 5 h"
+                } else {
+                    label = "\(name) · \(isWeekly ? "semaine" : "5 h")"
+                }
+                windows.append(LimitWindow(label: label, usedPercent: (1 - rem) * 100,
                                            resetsAt: (b["resetTime"] as? String).flatMap(parseISODate), group: name))
             }
         }

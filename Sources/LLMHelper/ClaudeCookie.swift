@@ -66,6 +66,166 @@ enum ClaudeCookieError: LocalizedError {
     }
 }
 
+/// Parse la réponse JSON commune à `claude.ai/api/organizations/<uuid>/usage` et `api.anthropic.com/api/oauth/usage`.
+func parseClaudeUsageJSON(_ data: Data, plan: String?, source: String) -> ProviderLimits? {
+    guard let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    var windows: [LimitWindow] = []
+    func add(_ key: String, _ label: String) {
+        guard let obj = j[key] as? [String: Any],
+              let util = (obj["utilization"] as? NSNumber)?.doubleValue else { return }
+        let reset = (obj["resets_at"] as? String).flatMap { parseISODate($0) }
+        windows.append(LimitWindow(label: label, usedPercent: util, resetsAt: reset))
+    }
+    add("five_hour", "Session 5 h")
+    add("seven_day", "Semaine")
+    add("seven_day_opus", "Opus · semaine")
+    add("seven_day_sonnet", "Sonnet · semaine")
+    add("seven_day_cowork", "Cowork · semaine")
+    add("seven_day_oauth_apps", "Apps · semaine")
+
+    guard !windows.isEmpty else { return nil }
+    return ProviderLimits(windows: windows, plan: plan, updated: Date(), source: source)
+}
+
+/// Lit directement les quotas Claude (5 h / 7 j) via le jeton OAuth auto-renouvelé de Claude Code
+/// (trousseau macOS « Claude Code-credentials » ou `~/.claude/.credentials.json`).
+actor ClaudeOAuthReader {
+    private struct Credentials {
+        let accessToken: String
+        let expiresAt: Date?
+        let plan: String?
+    }
+
+    private var cached: Credentials?
+    private var backoffUntil: Date = .distantPast
+
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 12
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        return URLSession(configuration: cfg)
+    }()
+
+    func fetchLimits() async -> ProviderLimits? {
+        if Date() < backoffUntil { return nil }
+        guard var creds = loadCredentials(forceReload: false) else { return nil }
+
+        let first = await requestUsage(creds: creds)
+        switch first {
+        case .ok(let limits):
+            return limits
+        case .unauthorized:
+            // Claude Code a peut-être renouvelé le jeton dans le trousseau : on relit une fois.
+            cached = nil
+            guard let refreshed = loadCredentials(forceReload: true),
+                  refreshed.accessToken != creds.accessToken else { return nil }
+            creds = refreshed
+            if case .ok(let limits) = await requestUsage(creds: creds) {
+                return limits
+            }
+            return nil
+        case .rateLimited:
+            backoffUntil = Date().addingTimeInterval(120)
+            return nil
+        case .failed:
+            return nil
+        }
+    }
+
+    private enum FetchOutcome {
+        case ok(ProviderLimits)
+        case unauthorized
+        case rateLimited
+        case failed
+    }
+
+    private func requestUsage(creds: Credentials) async -> FetchOutcome {
+        guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else { return .failed }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("claude-code/2.0", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse else { return .failed }
+
+        if http.statusCode == 401 || http.statusCode == 403 { return .unauthorized }
+        if http.statusCode == 429 { return .rateLimited }
+        guard (200..<300).contains(http.statusCode) else { return .failed }
+        guard let limits = parseClaudeUsageJSON(data, plan: creds.plan, source: "oauth") else { return .failed }
+        return .ok(limits)
+    }
+
+    private func loadCredentials(forceReload: Bool) -> Credentials? {
+        if !forceReload, let c = cached {
+            if let exp = c.expiresAt, exp.timeIntervalSinceNow > 60 {
+                return c
+            }
+            if c.expiresAt == nil {
+                return c
+            }
+        }
+        let raw = readKeychainRaw() ?? readFileRaw()
+        guard let raw, let creds = parseCredentials(raw) else {
+            cached = nil
+            return nil
+        }
+        cached = creds
+        return creds
+    }
+
+    private func readKeychainRaw() -> Data? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        proc.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+        let out = Pipe()
+        let err = Pipe()
+        proc.standardOutput = out
+        proc.standardError = err
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0, !data.isEmpty else { return nil }
+        return data
+    }
+
+    private func readFileRaw() -> Data? {
+        let path = ("~/.claude/.credentials.json" as NSString).expandingTildeInPath
+        return FileManager.default.contents(atPath: path)
+    }
+
+    private func parseCredentials(_ data: Data) -> Credentials? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let oauth = root["claudeAiOauth"] as? [String: Any],
+              let token = oauth["accessToken"] as? String, !token.isEmpty else { return nil }
+
+        var expiresAt: Date?
+        if let expMs = (oauth["expiresAt"] as? NSNumber)?.doubleValue, expMs > 0 {
+            let secs = expMs > 1e12 ? expMs / 1000.0 : expMs
+            expiresAt = Date(timeIntervalSince1970: secs)
+        }
+        let sub = (oauth["subscriptionType"] as? String)?.lowercased()
+        let plan: String?
+        switch sub {
+        case "max": plan = "Max"
+        case "pro": plan = "Pro"
+        case "team": plan = "Team"
+        case "enterprise": plan = "Enterprise"
+        case let s? where !s.isEmpty: plan = s.capitalized
+        default: plan = nil
+        }
+        return Credentials(accessToken: token, expiresAt: expiresAt, plan: plan)
+    }
+}
+
 /// Lit directement les quotas Claude (5 h / 7 j) via https://claude.ai/api/organizations/<uuid>/usage
 /// avec le cookie de session local — indépendant de tout navigateur ou extension.
 actor ClaudeCookieReader {
@@ -108,26 +268,10 @@ actor ClaudeCookieReader {
             throw ClaudeCookieError.invalidResponse
         }
         let data = try await get(url: url, cookie: cookie)
-        guard let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        guard let limits = parseClaudeUsageJSON(data, plan: plan, source: "cookie") else {
             throw ClaudeCookieError.invalidResponse
         }
-
-        var windows: [LimitWindow] = []
-        func add(_ key: String, _ label: String) {
-            guard let obj = j[key] as? [String: Any],
-                  let util = (obj["utilization"] as? NSNumber)?.doubleValue else { return }
-            let reset = (obj["resets_at"] as? String).flatMap { parseISODate($0) }
-            windows.append(LimitWindow(label: label, usedPercent: util, resetsAt: reset))
-        }
-        add("five_hour", "Session 5 h")
-        add("seven_day", "Semaine")
-        add("seven_day_opus", "Opus · semaine")
-        add("seven_day_sonnet", "Sonnet · semaine")
-        add("seven_day_cowork", "Cowork · semaine")
-        add("seven_day_oauth_apps", "Apps · semaine")
-
-        guard !windows.isEmpty else { throw ClaudeCookieError.invalidResponse }
-        return ProviderLimits(windows: windows, plan: plan, updated: Date(), source: "cookie")
+        return limits
     }
 
     private func resolveOrg(cookie: String) async throws -> (String, String?) {
