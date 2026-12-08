@@ -24,7 +24,7 @@ private actor ScanCoordinator {
         await claudeCookie.invalidateCache()
     }
 
-    func run(fetchLimits: Bool, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> (codex: ProviderLimits?, gemini: ProviderLimits?, claude: ProviderLimits?) {
+    func run(fetchLimits: Bool, forceRefresh: Bool = false, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> (codex: ProviderLimits?, gemini: ProviderLimits?, claude: ProviderLimits?) {
         nonisolated(unsafe) let c = claude
         nonisolated(unsafe) let x = codex
         nonisolated(unsafe) let g = gemini
@@ -48,7 +48,7 @@ private actor ScanCoordinator {
                     return nil
                 }
                 group.addTask {
-                    if let r = await oauthReader.fetchLimits() { return (.claude, r) }
+                    if let r = await oauthReader.fetchLimits(force: forceRefresh) { return (.claude, r) }
                     if let r = await cookieReader.fetchLimits() { return (.claude, r) }
                     return nil
                 }
@@ -332,13 +332,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Scan & actualisation temps réel
 
-    private func runScanPass(fetchLimits: Bool) async {
+    private func runScanPass(fetchLimits: Bool, forceRefresh: Bool = false) async {
         let store = self.store
         let existingClaude = await MainActor.run { store.limits[.claude] }
         let emit: @Sendable ([UsageEvent]) -> Void = { evs in
             Task { @MainActor in store.ingest(evs) }
         }
-        let res = await scanner.run(fetchLimits: fetchLimits, existingClaudeLimits: existingClaude, emit: emit)
+        let res = await scanner.run(fetchLimits: fetchLimits, forceRefresh: forceRefresh, existingClaudeLimits: existingClaude, emit: emit)
         await MainActor.run {
             if let l = res.codex { store.setLimits(.openai, l) }
             if let l = res.gemini { store.setLimits(.gemini, l) }
@@ -375,7 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            await self.runScanPass(fetchLimits: true)
+            await self.runScanPass(fetchLimits: true, forceRefresh: true)
             await MainActor.run {
                 self.store.forceRecompute()
                 self.updateLabel()

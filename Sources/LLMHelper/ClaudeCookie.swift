@@ -98,6 +98,9 @@ actor ClaudeOAuthReader {
 
     private var cached: Credentials?
     private var backoffUntil: Date = .distantPast
+    private var lastFetch: Date = .distantPast
+    private static let autoMinInterval: TimeInterval = 300   // 5 min entre deux polls auto (évite HTTP 429)
+    private static let manualMinInterval: TimeInterval = 15  // anti-spam sur le bouton Actualiser
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -108,10 +111,22 @@ actor ClaudeOAuthReader {
         return URLSession(configuration: cfg)
     }()
 
-    func fetchLimits() async -> ProviderLimits? {
-        if Date() < backoffUntil { return nil }
-        guard var creds = loadCredentials(forceReload: false) else { return nil }
+    func fetchLimits(force: Bool = false) async -> ProviderLimits? {
+        let now = Date()
+        if now < backoffUntil { return nil }
+        let minInterval = force ? Self.manualMinInterval : Self.autoMinInterval
+        if now.timeIntervalSince(lastFetch) < minInterval { return nil }
 
+        guard var creds = loadCredentials(forceReload: force) else { return nil }
+        // Ne pas envoyer un jeton déjà expiré (évite les 401/429 tant que Claude Code ne l'a pas renouvelé).
+        if let exp = creds.expiresAt, exp <= now {
+            cached = nil
+            guard let reloaded = loadCredentials(forceReload: true),
+                  reloaded.expiresAt == nil || reloaded.expiresAt! > now else { return nil }
+            creds = reloaded
+        }
+
+        lastFetch = now
         let first = await requestUsage(creds: creds)
         switch first {
         case .ok(let limits):
@@ -126,8 +141,9 @@ actor ClaudeOAuthReader {
                 return limits
             }
             return nil
-        case .rateLimited:
-            backoffUntil = Date().addingTimeInterval(120)
+        case .rateLimited(let retryAfter):
+            let delay = min(max(retryAfter ?? 300, 120), 3600)
+            backoffUntil = Date().addingTimeInterval(delay)
             return nil
         case .failed:
             return nil
@@ -137,7 +153,7 @@ actor ClaudeOAuthReader {
     private enum FetchOutcome {
         case ok(ProviderLimits)
         case unauthorized
-        case rateLimited
+        case rateLimited(TimeInterval?)
         case failed
     }
 
@@ -154,7 +170,10 @@ actor ClaudeOAuthReader {
               let http = resp as? HTTPURLResponse else { return .failed }
 
         if http.statusCode == 401 || http.statusCode == 403 { return .unauthorized }
-        if http.statusCode == 429 { return .rateLimited }
+        if http.statusCode == 429 {
+            let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+            return .rateLimited(retryAfter)
+        }
         guard (200..<300).contains(http.statusCode) else { return .failed }
         guard let limits = parseClaudeUsageJSON(data, plan: creds.plan, source: "oauth") else { return .failed }
         return .ok(limits)
