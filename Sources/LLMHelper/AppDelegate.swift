@@ -12,6 +12,7 @@ private actor ScanCoordinator {
     private let agy = AntigravityScanner()
     private let extra = ExtraToolsScanner()
     private let agyReader = AntigravityReader()
+    private let claudeOAuth = ClaudeOAuthReader()
     private let claudeCookie = ClaudeCookieReader()
 
     func testClaudeCookie() async throws -> ProviderLimits {
@@ -23,17 +24,18 @@ private actor ScanCoordinator {
         await claudeCookie.invalidateCache()
     }
 
-    func run(fetchLimits: Bool, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> (codex: ProviderLimits?, gemini: ProviderLimits?, claude: ProviderLimits?) {
+    func run(fetchLimits: Bool, forceRefresh: Bool = false, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> (codex: ProviderLimits?, gemini: ProviderLimits?, claude: ProviderLimits?) {
         nonisolated(unsafe) let c = claude
         nonisolated(unsafe) let x = codex
         nonisolated(unsafe) let g = gemini
         nonisolated(unsafe) let a = agy
         nonisolated(unsafe) let e = extra
         let reader = agyReader
+        let oauthReader = claudeOAuth
         let cookieReader = claudeCookie
 
         var geminiLimits: ProviderLimits?
-        var cookieClaudeLimits: ProviderLimits?
+        var liveClaudeLimits: ProviderLimits?
         await withTaskGroup(of: (Provider, ProviderLimits)?.self) { group in
             group.addTask { c.scan(emit: emit); return nil }
             group.addTask { x.scan(emit: emit); return nil }
@@ -46,6 +48,7 @@ private actor ScanCoordinator {
                     return nil
                 }
                 group.addTask {
+                    if let r = await oauthReader.fetchLimits(force: forceRefresh) { return (.claude, r) }
                     if let r = await cookieReader.fetchLimits() { return (.claude, r) }
                     return nil
                 }
@@ -53,14 +56,14 @@ private actor ScanCoordinator {
             for await res in group {
                 if let (p, r) = res {
                     if p == .gemini { geminiLimits = r }
-                    if p == .claude { cookieClaudeLimits = r }
+                    if p == .claude { liveClaudeLimits = r }
                 }
             }
         }
         ScanCache.shared.flushIfNeeded()
         let finalClaude: ProviderLimits?
-        if let cc = cookieClaudeLimits {
-            finalClaude = cc
+        if let lc = liveClaudeLimits {
+            finalClaude = lc
         } else {
             finalClaude = fetchLimits ? claude.readDesktopLimitsFallback(existing: existingClaudeLimits) : nil
         }
@@ -329,13 +332,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Scan & actualisation temps réel
 
-    private func runScanPass(fetchLimits: Bool) async {
+    private func runScanPass(fetchLimits: Bool, forceRefresh: Bool = false) async {
         let store = self.store
         let existingClaude = await MainActor.run { store.limits[.claude] }
         let emit: @Sendable ([UsageEvent]) -> Void = { evs in
             Task { @MainActor in store.ingest(evs) }
         }
-        let res = await scanner.run(fetchLimits: fetchLimits, existingClaudeLimits: existingClaude, emit: emit)
+        let res = await scanner.run(fetchLimits: fetchLimits, forceRefresh: forceRefresh, existingClaudeLimits: existingClaude, emit: emit)
         await MainActor.run {
             if let l = res.codex { store.setLimits(.openai, l) }
             if let l = res.gemini { store.setLimits(.gemini, l) }
@@ -372,7 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            await self.runScanPass(fetchLimits: true)
+            await self.runScanPass(fetchLimits: true, forceRefresh: true)
             await MainActor.run {
                 self.store.forceRecompute()
                 self.updateLabel()
