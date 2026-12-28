@@ -11,6 +11,7 @@ final class AppActions: ObservableObject {
     var removeAccountSnapshot: (Provider, String) -> Void = { _, _ in }
     var importBrowserCookies: () async -> Int = { 0 }
     var openSettings: () -> Void = {}
+    var openNews: () -> Void = {}
     var openDataFolder: () -> Void = {}
     var toggleLaunchAtLogin: () -> Void = {}
     var isLaunchAtLogin: () -> Bool = { false }
@@ -38,7 +39,6 @@ struct PopoverView: View {
     @State private var period: Period = .today
     @State private var expanded: Set<Provider> = []
     @State private var contentHeight: CGFloat = 600
-    @State private var showNews = false
 
     private var hasUnreadNews: Bool {
         news.items.count > settings.lastSeenNewsCount
@@ -52,9 +52,6 @@ struct PopoverView: View {
                     updateBanner
                 } else if let msg = updater.statusMessage ?? updater.errorMessage {
                     updateInfoBanner(msg, isError: updater.errorMessage != nil)
-                }
-                if showNews {
-                    NewsDrawerCard(isPresented: $showNews)
                 }
                 let hasClaudeLive = store.hasClaudeCookie || store.limits[.claude]?.source == "oauth"
                 if !hasClaudeLive && (store.extensionLastSeen == nil || Date().timeIntervalSince(store.extensionLastSeen!) > 300) {
@@ -98,15 +95,13 @@ struct PopoverView: View {
                 Text("Live").font(.caption).foregroundStyle(.secondary)
             }
             Button {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                    showNews.toggle()
-                    if showNews { settings.lastSeenNewsCount = news.items.count }
-                }
+                settings.lastSeenNewsCount = news.items.count
+                actions.openNews()
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "newspaper")
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(showNews ? Color.accentColor : .secondary)
+                        .foregroundStyle(.secondary)
                         .frame(width: 22, height: 22)
                     if hasUnreadNews {
                         Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: -1, y: 1)
@@ -115,7 +110,7 @@ struct PopoverView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Nouveautés modèles & baisses de tarifs")
+            .help("Actualités IA, builders & modèles")
 
             Button {
                 actions.refresh()
@@ -145,6 +140,10 @@ struct PopoverView: View {
             .help("Paramètres (⌘,)")
 
             Menu {
+                Button("Actualités IA…") {
+                    settings.lastSeenNewsCount = news.items.count
+                    actions.openNews()
+                }
                 Button("Paramètres…") { actions.openSettings() }
                 Button("Actualiser") { actions.refresh() }
                 Divider()
@@ -208,7 +207,7 @@ struct PopoverView: View {
             ClaudeLogoView(size: 16).foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Comptes non connectés").font(.system(.caption, weight: .semibold))
-                Text("Ajoute tes comptes Claude, OpenAI, Gemini, Mistral ou OpenRouter dans Paramètres.")
+                Text("Ajoute tes comptes Claude, ChatGPT, Gemini, Mistral ou OpenRouter dans Paramètres.")
                     .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
@@ -268,51 +267,6 @@ struct RecommendationBanner: View {
         }
         .padding(.horizontal, 11).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(rec.provider.color.opacity(0.09)))
-    }
-}
-
-// MARK: - Tiroir Nouveautés modèles
-
-struct NewsDrawerCard: View {
-    @EnvironmentObject var news: ModelNewsStore
-    @Binding var isPresented: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Nouveautés modèles & prix", systemImage: "newspaper.fill")
-                    .font(.system(.caption, weight: .semibold))
-                Spacer()
-                Button { withAnimation { isPresented = false } } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                }.buttonStyle(.plain)
-            }
-            if news.items.isEmpty {
-                Text("Aucune nouveauté détectée pour le moment. Les nouveaux modèles et baisses de tarifs de LiteLLM apparaîtront ici automatiquement.")
-                    .font(.caption2).foregroundStyle(.secondary)
-            } else {
-                ForEach(news.items.prefix(5)) { item in
-                    HStack(alignment: .top, spacing: 7) {
-                        Image(systemName: item.kind == "price_drop" ? "arrow.down.circle.fill" : (item.kind == "new_model" ? "sparkle" : "info.circle.fill"))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(item.kind == "price_drop" ? .green : Color.accentColor)
-                            .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                            Text(item.detail).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer()
-                        if let u = item.url, let url = URL(string: u) {
-                            Button { NSWorkspace.shared.open(url) } label: {
-                                Image(systemName: "arrow.up.right").font(.system(size: 9.5)).foregroundStyle(.tertiary)
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(11)
-        .background(Card())
     }
 }
 

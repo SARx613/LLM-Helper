@@ -121,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var statusItem: NSStatusItem!
     private var settingsWindow: NSWindow?
+    private var newsWindow: NSWindow?
     private let popover = NSPopover()
     private var clickOutsideMonitor: Any?
     private var escapeMonitor: Any?
@@ -246,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         actions.quit = { NSApp.terminate(nil) }
         actions.refresh = { [weak self] in self?.triggerFullRefresh() }
         actions.openSettings = { [weak self] in self?.openSettingsWindow() }
+        actions.openNews = { [weak self] in self?.openNewsWindow() }
         actions.checkUpdates = { [weak self] in self?.updater.checkForUpdates(silent: false) }
         actions.openDataFolder = { NSWorkspace.shared.open(AppPaths.support) }
         actions.isLaunchAtLogin = { SMAppService.mainApp.status == .enabled }
@@ -335,6 +337,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             settingsWindow = win
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func openNewsWindow() {
+        if popover.isShown { popover.performClose(nil) }
+        if newsWindow == nil {
+            let view = NewsFeedWindowView()
+                .environmentObject(news)
+            let host = NSHostingController(rootView: view)
+            let win = NSWindow(contentViewController: host)
+            win.title = "Actualités IA & Modèles — LLM Helper"
+            win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            win.isReleasedWhenClosed = false
+            win.setContentSize(NSSize(width: 720, height: 580))
+            win.minSize = NSSize(width: 640, height: 500)
+            win.center()
+            newsWindow = win
+        }
+        newsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -546,6 +567,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             menu.addItem(custom)
         }
         menu.addItem(.separator())
+        let newsItem = NSMenuItem(title: "Actualités IA…", action: #selector(menuOpenNews), keyEquivalent: "")
+        newsItem.target = self
+        menu.addItem(newsItem)
         let settingsItem = NSMenuItem(title: "Paramètres…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -565,6 +589,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc private func menuExtend30() { awake.extend(by: 1800) }
     @objc private func menuStop() { awake.stop() }
     @objc private func menuConfigureLid() { awake.installLidHelper() }
+    @objc private func menuOpenNews() {
+        settings.lastSeenNewsCount = news.items.count
+        openNewsWindow()
+    }
     @objc private func menuOpenSettings() { openSettingsWindow() }
     @objc private func menuRefresh() { triggerFullRefresh() }
     @objc private func menuQuit() { NSApp.terminate(nil) }

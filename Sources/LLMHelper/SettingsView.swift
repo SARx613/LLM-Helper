@@ -14,6 +14,7 @@ struct SettingsView: View {
         case accounts = "Comptes"
         case menuBar = "Barre de menus"
         case alerts = "Alertes & Budget"
+        case benchmarks = "Benchmarks"
         case tools = "Comparateur"
         case system = "Système"
 
@@ -23,6 +24,7 @@ struct SettingsView: View {
             case .accounts: return "person.2.fill"
             case .menuBar: return "menubar.rectangle"
             case .alerts: return "bell.badge.fill"
+            case .benchmarks: return "chart.xyaxis.line"
             case .tools: return "arrow.left.arrow.right.circle.fill"
             case .system: return "gearshape.fill"
             }
@@ -43,6 +45,7 @@ struct SettingsView: View {
                     case .accounts: AccountsSettingsTab()
                     case .menuBar: MenuBarSettingsTab()
                     case .alerts: AlertsSettingsTab()
+                    case .benchmarks: BenchmarksGuideView()
                     case .tools: ComparatorSettingsTab()
                     case .system: SystemSettingsTab()
                     }
@@ -51,7 +54,7 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(width: 680, height: 520)
+        .frame(width: 750, height: 590)
     }
 }
 
@@ -75,7 +78,7 @@ private struct AccountsSettingsTab: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Comptes & multi-providers").font(.title3.bold())
-                    Text("Ajoute plusieurs comptes Claude, Gemini, OpenAI/Codex, Mistral ou OpenRouter.")
+                    Text("Ajoute plusieurs comptes Claude, Gemini, ChatGPT/Codex, Mistral ou OpenRouter.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -248,31 +251,59 @@ private struct MenuBarSettingsTab: View {
 
             GroupBox("Nombre de comptes affichés") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Picker("Afficher", selection: $settings.menuBarMaxAccounts) {
-                        Text("Auto (max 2)").tag(0)
-                        Text("1 compte").tag(1)
-                        Text("2 comptes").tag(2)
-                        Text("3 comptes").tag(3)
-                        Text("4 comptes").tag(4)
-                        Text("Tous").tag(99)
+                    HStack(spacing: 12) {
+                        Text("Comptes max")
+                            .font(.subheadline)
+                            .frame(width: 100, alignment: .leading)
+                        Picker("Comptes max", selection: $settings.menuBarMaxAccounts) {
+                            Text("Auto").tag(0)
+                            Text("1").tag(1)
+                            Text("2").tag(2)
+                            Text("3").tag(3)
+                            Text("4").tag(4)
+                            Text("Tous").tag(99)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 320)
+                        Spacer(minLength: 0)
                     }
-                    .pickerStyle(.segmented)
 
-                    Picker("Priorité", selection: $settings.menuBarSelectionMode) {
-                        ForEach(MenuBarSelectionMode.allCases) { m in Text(m.title).tag(m) }
+                    Text("Mode Auto : affiche jusqu'à 2 comptes les plus actifs.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 112)
+
+                    HStack(spacing: 12) {
+                        Text("Priorité")
+                            .font(.subheadline)
+                            .frame(width: 100, alignment: .leading)
+                        Picker("Priorité", selection: $settings.menuBarSelectionMode) {
+                            ForEach(MenuBarSelectionMode.allCases) { m in Text(m.title).tag(m) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 240, alignment: .leading)
+                        Spacer(minLength: 0)
                     }
+
+                    Divider().opacity(0.5)
 
                     Toggle("Afficher le % restant (façon batterie) au lieu du % utilisé", isOn: $settings.showRemainingPercent)
                     Toggle("Mode confidentialité (flouter les emails, noms et montants $)", isOn: $settings.privacyMode)
                 }
-                .padding(8)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if settings.menuBarSelectionMode == .pinned {
                 GroupBox("Comptes épinglés") {
                     let all = store.allAccountSnapshots()
                     if all.isEmpty {
-                        Text("Aucun compte détecté pour l'instant.").font(.caption).foregroundStyle(.secondary).padding(6)
+                        Text("Aucun compte détecté pour l'instant.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(all) { acc in
@@ -288,7 +319,8 @@ private struct MenuBarSettingsTab: View {
                                 }
                             }
                         }
-                        .padding(8)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -299,7 +331,8 @@ private struct MenuBarSettingsTab: View {
                     Text("Déplaçable librement et toujours à portée de main (double-clic pour ouvrir LLM Helper).")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
-                .padding(8)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -355,7 +388,7 @@ private struct AlertsSettingsTab: View {
                         Text("$/mois").foregroundStyle(.secondary)
                     }
                     HStack {
-                        Text("OpenAI :").frame(width: 80, alignment: .leading)
+                        Text("ChatGPT :").frame(width: 80, alignment: .leading)
                         TextField("20", value: $settings.openaiPlanPrice, format: .number).textFieldStyle(.roundedBorder).frame(width: 70)
                         Text("$/mois").foregroundStyle(.secondary)
                     }
@@ -379,8 +412,9 @@ private struct ComparatorSettingsTab: View {
         (.gemini, "gemini-4-neon", "Gemini 4 Neon"),
         (.gemini, "gemini-4-hydrogen", "Gemini 4 Hydrogen"),
         (.gemini, "gemini-3.8-flash", "Gemini 3.8 Flash"),
-        (.openai, "gpt-5.4", "GPT-5.4"),
-        (.openai, "gpt-5.4-mini", "GPT-5.4 Mini"),
+        (.openai, "gpt-6.2-astra", "GPT-6.2 Astra"),
+        (.openai, "gpt-6.2-sol", "GPT-6.2 Sol"),
+        (.openai, "gpt-6-luna", "GPT-6 Luna"),
         (.mistral, "mistral-large-latest", "Mistral Large"),
     ]
 

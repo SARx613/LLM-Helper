@@ -143,26 +143,36 @@ final class UsageStore: ObservableObject {
         return out
     }
 
-    /// Routeur intelligent : recommande le meilleur compte/modèle avec le plus de marge disponible.
+    /// Routeur intelligent : recommande le meilleur compte payant/actif avec le plus de marge disponible.
+    /// Exclut les forfaits gratuits (ex. ChatGPT Free sans Codex) et les clés API sans quota chiffré.
     func recommendedAccount(now: Date = Date()) -> AccountRecommendation? {
         let candidates = allAccountSnapshots().compactMap { snap -> AccountRecommendation? in
             guard let p = snap.provider else { return nil }
             if health[p]?.state == .outage { return nil }
+            let planLower = (snap.limits.plan ?? "").lowercased()
+            if planLower.contains("free") { return nil }
             let relevantWindows: [LimitWindow] = {
                 if p == .gemini, snap.limits.windows.contains(where: { $0.group == "Gemini" }) {
                     return snap.limits.windows.filter { $0.group == "Gemini" }
                 }
                 return snap.limits.windows
             }()
-            // Ignore les entrées « API active » sans véritable pourcentage
-            let real = relevantWindows.filter { $0.windowDuration != nil || $0.usedPercent > 0 }
+            // Ignore les fenêtres purement indicatives « Mois: 0% » sans véritable abonnement
+            let real = relevantWindows.filter { w in
+                let isEmptyMonthly = w.label.lowercased() == "mois" && w.usedPercent <= 0.1 && snap.limits.source == "web"
+                return !isEmptyMonthly && (w.windowDuration != nil || w.usedPercent > 0)
+            }
             guard !real.isEmpty else { return nil }
             let maxUsed = real.map { $0.effectivePercent(now: now) }.max() ?? 100
             let free = max(0, 100 - maxUsed)
             guard free >= 10 else { return nil }
             let soonestReset = real.compactMap(\.resetsAt).filter { $0 > now }.min()
             let resetNote = soonestReset.map { "reset \(Fmt.countdown(to: $0, now: now))" }
-            return AccountRecommendation(provider: p, label: snap.label, freePercent: free, resetNote: resetNote)
+            let displayLabel: String = {
+                if snap.label.lowercased() == "openai" { return "ChatGPT" }
+                return snap.label
+            }()
+            return AccountRecommendation(provider: p, label: displayLabel, freePercent: free, resetNote: resetNote)
         }
         guard candidates.count >= 2 else { return nil }
         return candidates.max { a, b in

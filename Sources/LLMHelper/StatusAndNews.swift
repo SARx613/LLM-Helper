@@ -66,16 +66,37 @@ actor ProviderStatusMonitor {
     }
 }
 
-// MARK: - Nouveautés modèles & baisses de tarifs (détection automatique via LiteLLM + flux RSS)
+// MARK: - Fil d'actualités IA, startups, Claude Code builders, modèles & prix
+
+enum NewsCategory: String, CaseIterable, Codable, Identifiable {
+    case all = "Tout"
+    case builders = "Builders & Code"
+    case models = "Modèles & Prix"
+    case startups = "Startups & Idées"
+    case announcements = "Annonces"
+
+    var id: String { rawValue }
+}
 
 struct ModelNewsItem: Codable, Identifiable {
     var id: String
-    var kind: String            // "new_model", "price_drop", "release"
+    var kind: String            // "new_model", "price_drop", "builder", "startup", "announcement"
     var provider: String
     var title: String
     var detail: String
+    var sourceName: String? = nil
+    var points: Int? = nil
     var date: Date
     var url: String?
+
+    var category: NewsCategory {
+        switch kind {
+        case "new_model", "price_drop": return .models
+        case "builder": return .builders
+        case "startup": return .startups
+        default: return .announcements
+        }
+    }
 }
 
 @MainActor
@@ -83,6 +104,8 @@ final class ModelNewsStore: ObservableObject {
     static let shared = ModelNewsStore()
 
     @Published private(set) var items: [ModelNewsItem] = []
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var lastRefresh: Date?
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return e
@@ -104,13 +127,10 @@ final class ModelNewsStore: ObservableObject {
             let id = "new:\(m.model)"
             guard !items.contains(where: { $0.id == id }) else { continue }
             addedItems.append(ModelNewsItem(
-                id: id,
-                kind: "new_model",
-                provider: prov,
+                id: id, kind: "new_model", provider: prov,
                 title: "Nouveau modèle : \(m.model)",
                 detail: String(format: "$%.2f / $%.2f par M tokens", m.input * 1e6, m.output * 1e6),
-                date: now,
-                url: Self.docsURL(for: prov)
+                sourceName: "LiteLLM", date: now, url: Self.docsURL(for: prov)
             ))
         }
         for p in priceDrops.prefix(6) {
@@ -119,46 +139,138 @@ final class ModelNewsStore: ObservableObject {
             let id = "drop:\(p.model):\(Int(p.newIn * 1e8))"
             guard !items.contains(where: { $0.id == id }) else { continue }
             addedItems.append(ModelNewsItem(
-                id: id,
-                kind: "price_drop",
-                provider: prov,
+                id: id, kind: "price_drop", provider: prov,
                 title: "Baisse de prix (\(pct > 0 ? "-\(pct) %" : "MAJ")) : \(p.model)",
                 detail: String(format: "$%.2f → $%.2f / $%.2f → $%.2f (par M)", p.oldIn * 1e6, p.newIn * 1e6, p.oldOut * 1e6, p.newOut * 1e6),
-                date: now,
-                url: Self.docsURL(for: prov)
+                sourceName: "LiteLLM", date: now, url: Self.docsURL(for: prov)
             ))
         }
         if !addedItems.isEmpty {
-            items = Array((addedItems + items).prefix(30))
-            save()
+            merge(addedItems)
             if AppSettings.shared.alertOnNewModel, let first = addedItems.first {
                 QuotaNotifier.shared.sendInfo(title: first.title, body: first.detail)
             }
         }
     }
 
-    /// Récupère aussi les derniers billets/incidents officiels (OpenAI RSS changelog).
+    /// Récupère un vrai feed IA complet : builders Claude Code, startups IA, lancements & annonces officielles.
+    /// Zéro spam de status page / pannes résolues.
     func refreshFeeds() async {
-        guard let url = URL(string: "https://status.openai.com/history.rss") else { return }
-        guard let (data, resp) = try? await URLSession.shared.data(from: url),
-              (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-        let xml = String(decoding: data, as: UTF8.self)
-        var parsed: [ModelNewsItem] = []
-        let chunks = xml.components(separatedBy: "<item>").dropFirst().prefix(3)
-        for chunk in chunks {
-            guard let title = Self.tag("title", in: chunk),
-                  let link = Self.tag("link", in: chunk) else { continue }
-            let clean = title.replacingOccurrences(of: "<![CDATA[", with: "").replacingOccurrences(of: "]]>", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else { continue }
-            let id = "rss:\(link)"
-            if !items.contains(where: { $0.id == id }) {
-                parsed.append(ModelNewsItem(id: id, kind: "release", provider: "openai", title: clean, detail: "status.openai.com", date: Date(), url: link))
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        var fetched: [ModelNewsItem] = []
+        await withTaskGroup(of: [ModelNewsItem].self) { group in
+            group.addTask { await Self.fetchHN(query: "claude code", kind: "builder", minPoints: 40, limit: 12) }
+            group.addTask { await Self.fetchHN(query: "built with AI startup revenue OR sold OR launched", kind: "startup", minPoints: 30, limit: 10) }
+            group.addTask { await Self.fetchHN(query: "LLM benchmark OR Gemini OR Codex", kind: "builder", minPoints: 45, limit: 10) }
+            group.addTask { await Self.fetchRSS(url: "https://techcrunch.com/category/artificial-intelligence/feed/", source: "TechCrunch AI", kind: "startup", provider: "openai", limit: 12) }
+            group.addTask { await Self.fetchRSS(url: "https://openai.com/news/rss.xml", source: "ChatGPT / OpenAI", kind: "announcement", provider: "openai", limit: 8) }
+            group.addTask { await Self.fetchRSS(url: "https://blog.google/technology/ai/rss/", source: "Google AI", kind: "announcement", provider: "gemini", limit: 8) }
+            for await batch in group {
+                fetched.append(contentsOf: batch)
             }
         }
-        if !parsed.isEmpty {
-            items = Array((parsed + items).prefix(30))
-            save()
+
+        if !fetched.isEmpty {
+            merge(fetched)
         }
+        lastRefresh = Date()
+    }
+
+    private func merge(_ incoming: [ModelNewsItem]) {
+        var byID: [String: ModelNewsItem] = [:]
+        // Purge les anciens items RSS status.openai.com (incidents résolus)
+        for it in items where !it.id.hasPrefix("rss:https://status.") && it.sourceName != "status.openai.com" {
+            byID[it.id] = it
+        }
+        for it in incoming {
+            byID[it.id] = it
+        }
+        items = Array(byID.values.sorted { $0.date > $1.date }.prefix(80))
+        save()
+    }
+
+    private static func fetchHN(query: String, kind: String, minPoints: Int, limit: Int) async -> [ModelNewsItem] {
+        guard let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://hn.algolia.com/api/v1/search_by_date?query=\(q)&tags=story&numericFilters=points>\(minPoints)&hitsPerPage=\(limit)") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("LLM-Helper/2.1", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let hits = root["hits"] as? [[String: Any]] else { return [] }
+
+        let iso = ISO8601DateFormatter()
+        return hits.compactMap { h -> ModelNewsItem? in
+            guard let oid = h["objectID"] as? String,
+                  let title = h["title"] as? String, !title.isEmpty else { return nil }
+            let pts = (h["points"] as? NSNumber)?.intValue ?? 0
+            let comments = (h["num_comments"] as? NSNumber)?.intValue ?? 0
+            let storyURL = (h["url"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? "https://news.ycombinator.com/item?id=\(oid)"
+            let created = (h["created_at"] as? String).flatMap { iso.date(from: $0) } ?? Date()
+            let domain = URL(string: storyURL)?.host?.replacingOccurrences(of: "www.", with: "") ?? "Hacker News"
+            return ModelNewsItem(
+                id: "hn:\(oid)",
+                kind: kind,
+                provider: guessProvider(title),
+                title: title,
+                detail: "\(pts) pts · \(comments) comm. · \(domain)",
+                sourceName: "Hacker News",
+                points: pts,
+                date: created,
+                url: storyURL
+            )
+        }
+    }
+
+    private static func fetchRSS(url urlStr: String, source: String, kind: String, provider: String, limit: Int) async -> [ModelNewsItem] {
+        guard let url = URL(string: urlStr) else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("LLM-Helper/2.1", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        let xml = String(decoding: data, as: UTF8.self)
+        let chunks = xml.components(separatedBy: "<item>").dropFirst().prefix(limit)
+        let rfc = DateFormatter()
+        rfc.locale = Locale(identifier: "en_US_POSIX")
+        rfc.dateFormat = "EEE, dd MMM yyyy HH:mm:ss Z"
+
+        return chunks.compactMap { chunk -> ModelNewsItem? in
+            guard let rawTitle = tag("title", in: chunk),
+                  let rawLink = tag("link", in: chunk) else { return nil }
+            let title = cleanHTML(rawTitle)
+            let link = cleanHTML(rawLink)
+            guard !title.isEmpty, !link.isEmpty else { return nil }
+            let rawDesc = tag("description", in: chunk).map(cleanHTML) ?? source
+            let desc = rawDesc.count > 130 ? String(rawDesc.prefix(127)) + "…" : rawDesc
+            let date = tag("pubDate", in: chunk).flatMap { rfc.date(from: cleanHTML($0)) } ?? Date()
+            return ModelNewsItem(
+                id: "feed:\(link)",
+                kind: kind,
+                provider: guessProvider(title, fallback: provider),
+                title: title,
+                detail: desc.isEmpty ? source : desc,
+                sourceName: source,
+                date: date,
+                url: link
+            )
+        }
+    }
+
+    private static func cleanHTML(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: "<![CDATA[", with: "")
+            .replacingOccurrences(of: "]]>", with: "")
+        t = t.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let entities: [(String, String)] = [
+            ("&amp;", "&"), ("&quot;", "\""), ("&#039;", "'"), ("&#8217;", "’"),
+            ("&#8216;", "‘"), ("&#8220;", "“"), ("&#8221;", "”"), ("&#8211;", "–"),
+            ("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"),
+        ]
+        for (a, b) in entities { t = t.replacingOccurrences(of: a, with: b) }
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func tag(_ name: String, in text: String) -> String? {
@@ -167,12 +279,13 @@ final class ModelNewsStore: ObservableObject {
         return String(text[r1.upperBound..<r2.lowerBound])
     }
 
-    private static func guessProvider(_ model: String) -> String {
-        let m = model.lowercased()
-        if m.contains("claude") { return "claude" }
-        if m.contains("gemini") { return "gemini" }
+    private static func guessProvider(_ text: String, fallback: String = "claude") -> String {
+        let m = text.lowercased()
+        if m.contains("claude") || m.contains("anthropic") { return "claude" }
+        if m.contains("gemini") || m.contains("google") || m.contains("deepmind") { return "gemini" }
         if m.contains("mistral") || m.contains("codestral") || m.contains("magistral") { return "mistral" }
-        return "openai"
+        if m.contains("gpt") || m.contains("openai") || m.contains("chatgpt") || m.contains("codex") { return "openai" }
+        return fallback
     }
 
     private static func docsURL(for provider: String) -> String {
@@ -187,7 +300,8 @@ final class ModelNewsStore: ObservableObject {
     private func load() {
         if let data = try? Data(contentsOf: AppPaths.newsFile),
            let arr = try? decoder.decode([ModelNewsItem].self, from: data) {
-            items = arr
+            // Supprime immédiatement les anciens items de pannes résolues
+            items = arr.filter { !$0.id.hasPrefix("rss:https://status.") && $0.sourceName != "status.openai.com" }
         }
     }
 

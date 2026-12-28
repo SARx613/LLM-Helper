@@ -18,7 +18,7 @@ enum Provider: String, CaseIterable, Codable, Identifiable {
     var shortName: String {
         switch self {
         case .claude: return "Claude"
-        case .openai: return "OpenAI"
+        case .openai: return "ChatGPT"
         case .gemini: return "Gemini"
         case .mistral: return "Mistral"
         case .openrouter: return "OpenRouter"
