@@ -4,8 +4,12 @@ import SwiftUI
 struct AccountRecommendation {
     let provider: Provider
     let label: String
+    let windowLabel: String
     let freePercent: Double
+    let hoursToReset: Double?
+    let urgencyScore: Double     // % libre par heure restante (plus élevé = expire plus vite)
     let resetNote: String?
+    let reason: String
 }
 
 @MainActor
@@ -143,8 +147,9 @@ final class UsageStore: ObservableObject {
         return out
     }
 
-    /// Routeur intelligent : recommande le meilleur compte payant/actif avec le plus de marge disponible.
-    /// Exclut les forfaits gratuits (ex. ChatGPT Free sans Codex) et les clés API sans quota chiffré.
+    /// Routeur intelligent : équilibre le % dépensable ET le temps restant avant reset (« use it or lose it »).
+    /// Ex. 92 % semaine libre qui reset dans 7 h (13,1 %/h) passe largement devant 73 % qui reset dans 3,5 j (0,9 %/h).
+    /// Exclut les forfaits gratuits (ex. ChatGPT Free sans Codex) et les fenêtres vides « Mois : 0 % ».
     func recommendedAccount(now: Date = Date()) -> AccountRecommendation? {
         let candidates = allAccountSnapshots().compactMap { snap -> AccountRecommendation? in
             guard let p = snap.provider else { return nil }
@@ -163,21 +168,90 @@ final class UsageStore: ObservableObject {
                 return !isEmptyMonthly && (w.windowDuration != nil || w.usedPercent > 0)
             }
             guard !real.isEmpty else { return nil }
-            let maxUsed = real.map { $0.effectivePercent(now: now) }.max() ?? 100
-            let free = max(0, 100 - maxUsed)
+
+            let isSession: (LimitWindow) -> Bool = { $0.label.lowercased().contains("5 h") || ($0.windowDuration ?? 0) <= 6 * 3600 }
+            let isLong: (LimitWindow) -> Bool = {
+                let l = $0.label.lowercased()
+                return l.contains("semaine") || l.contains("week") || l.contains("mois") || ($0.windowDuration ?? 0) > 24 * 3600
+            }
+
+            // Si la session courte (5 h) est saturée (>= 92 %), ce compte n'est pas utilisable immédiatement.
+            let sessionWin = real.first(where: isSession)
+            let sessionFree = sessionWin.map { max(0, 100 - $0.effectivePercent(now: now)) } ?? 100
+            guard sessionFree >= 8 else { return nil }
+
+            // Priorité à la fenêtre longue (semaine/mois) qui a un reset futur : perdre une semaine de quota pèse bien plus que 5 h.
+            let longWithReset = real.filter { isLong($0) && ($0.resetsAt.map { $0 > now } ?? false) }
+            let chosen: LimitWindow
+            let chosenIsLong: Bool
+            if let lw = longWithReset.max(by: { a, b in
+                let aFree = max(0, 100 - a.effectivePercent(now: now))
+                let bFree = max(0, 100 - b.effectivePercent(now: now))
+                let aH = max((a.resetsAt!.timeIntervalSince(now)) / 3600, 0.5)
+                let bH = max((b.resetsAt!.timeIntervalSince(now)) / 3600, 0.5)
+                return (aFree / aH) < (bFree / bH)
+            }) {
+                chosen = lw
+                chosenIsLong = true
+            } else if let lw = real.first(where: isLong) {
+                chosen = lw
+                chosenIsLong = true
+            } else {
+                chosen = sessionWin ?? real[0]
+                chosenIsLong = false
+            }
+
+            let free = max(0, 100 - chosen.effectivePercent(now: now))
             guard free >= 10 else { return nil }
-            let soonestReset = real.compactMap(\.resetsAt).filter { $0 > now }.min()
-            let resetNote = soonestReset.map { "reset \(Fmt.countdown(to: $0, now: now))" }
+
+            let hoursLeft: Double? = chosen.resetsAt.flatMap { r in
+                r > now ? max(r.timeIntervalSince(now) / 3600, 0.5) : nil
+            }
+            // Score d'urgence : % libre / heures restantes, pondéré pour :
+            // - privilégier les fenêtres longues (semaine/mois) vs 5 h (×1.8)
+            // - freiner si la session 5 h est déjà bien entamée (< 30 % dispo)
+            let rawRate = hoursLeft.map { free / $0 } ?? (free / 168.0)
+            let durationWeight = chosenIsLong ? 1.8 : 0.45
+            let throttleFactor = sessionFree < 30 ? max(0.35, sessionFree / 30.0) : 1.0
+            let expiryBonus = (chosenIsLong && (hoursLeft ?? 999) <= 24) ? 1.4 : 1.0
+            let score = rawRate * durationWeight * throttleFactor * expiryBonus
+
+            let resetNote = chosen.resetsAt.flatMap { $0 > now ? "reset \(Fmt.countdown(to: $0, now: now))" : nil }
+            let shortWinLabel: String = {
+                let l = chosen.label.lowercased()
+                if l.contains("semaine") || l.contains("week") { return "sem." }
+                if l.contains("mois") { return "mois" }
+                if l.contains("5 h") { return "5 h" }
+                return chosen.label
+            }()
             let displayLabel: String = {
                 if snap.label.lowercased() == "openai" { return "ChatGPT" }
+                if p == .gemini && snap.label.contains("@") { return "Gemini" }
                 return snap.label
             }()
-            return AccountRecommendation(provider: p, label: displayLabel, freePercent: free, resetNote: resetNote)
+            let rateText = hoursLeft.map { h in
+                String(format: "≈ %.1f %%/h à dépenser avant expiration (reset %@)", free / h, Fmt.countdown(to: now.addingTimeInterval(h * 3600), now: now)).replacingOccurrences(of: ".", with: ",")
+            } ?? "Quota le plus disponible"
+            let sessionNote = (chosenIsLong && sessionWin != nil && sessionFree < 99)
+                ? " · Session 5 h : \(Int(sessionFree.rounded())) % libre"
+                : ""
+            let reason = "\(chosen.label) : \(Int(free.rounded())) % libre — \(rateText)\(sessionNote)"
+
+            return AccountRecommendation(
+                provider: p,
+                label: displayLabel,
+                windowLabel: shortWinLabel,
+                freePercent: free,
+                hoursToReset: hoursLeft,
+                urgencyScore: score,
+                resetNote: resetNote,
+                reason: reason
+            )
         }
         guard candidates.count >= 2 else { return nil }
         return candidates.max { a, b in
-            if abs(a.freePercent - b.freePercent) > 5 { return a.freePercent < b.freePercent }
-            return a.provider == .claude && b.provider != .claude
+            if abs(a.urgencyScore - b.urgencyScore) > 0.05 { return a.urgencyScore < b.urgencyScore }
+            return a.freePercent < b.freePercent
         }
     }
 
@@ -217,11 +291,16 @@ final class UsageStore: ObservableObject {
             "updated": iso.string(from: lastUpdate),
         ]
         if let rec = recommendedAccount() {
-            obj["recommended"] = [
+            var recObj: [String: Any] = [
                 "provider": rec.provider.rawValue,
                 "label": rec.label,
+                "windowLabel": rec.windowLabel,
                 "freePercent": (rec.freePercent * 10).rounded() / 10,
+                "urgencyScore": (rec.urgencyScore * 100).rounded() / 100,
+                "reason": rec.reason,
             ]
+            if let h = rec.hoursToReset { recObj["hoursToReset"] = (h * 10).rounded() / 10 }
+            obj["recommended"] = recObj
         }
         var costs: [String: Any] = [:]
         for p in Period.allCases {

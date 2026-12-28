@@ -122,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var settingsWindow: NSWindow?
     private var newsWindow: NSWindow?
+    private var benchmarksWindow: NSWindow?
     private let popover = NSPopover()
     private var clickOutsideMonitor: Any?
     private var escapeMonitor: Any?
@@ -248,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         actions.refresh = { [weak self] in self?.triggerFullRefresh() }
         actions.openSettings = { [weak self] in self?.openSettingsWindow() }
         actions.openNews = { [weak self] in self?.openNewsWindow() }
+        actions.openBenchmarks = { [weak self] in self?.openBenchmarksWindow() }
         actions.checkUpdates = { [weak self] in self?.updater.checkForUpdates(silent: false) }
         actions.openDataFolder = { NSWorkspace.shared.open(AppPaths.support) }
         actions.isLaunchAtLogin = { SMAppService.mainApp.status == .enabled }
@@ -356,6 +358,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             newsWindow = win
         }
         newsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func openBenchmarksWindow() {
+        if popover.isShown { popover.performClose(nil) }
+        if benchmarksWindow == nil {
+            let view = BenchmarksWindowView()
+                .environmentObject(store)
+            let host = NSHostingController(rootView: view)
+            let win = NSWindow(contentViewController: host)
+            win.title = "Benchmarks & Guide des modèles — LLM Helper"
+            win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            win.isReleasedWhenClosed = false
+            win.setContentSize(NSSize(width: 920, height: 720))
+            win.minSize = NSSize(width: 780, height: 580)
+            win.center()
+            benchmarksWindow = win
+        }
+        benchmarksWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -570,6 +591,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let newsItem = NSMenuItem(title: "Actualités IA…", action: #selector(menuOpenNews), keyEquivalent: "")
         newsItem.target = self
         menu.addItem(newsItem)
+        let benchItem = NSMenuItem(title: "Benchmarks & modèles…", action: #selector(menuOpenBenchmarks), keyEquivalent: "")
+        benchItem.target = self
+        menu.addItem(benchItem)
         let settingsItem = NSMenuItem(title: "Paramètres…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -593,6 +617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         settings.lastSeenNewsCount = news.items.count
         openNewsWindow()
     }
+    @objc private func menuOpenBenchmarks() { openBenchmarksWindow() }
     @objc private func menuOpenSettings() { openSettingsWindow() }
     @objc private func menuRefresh() { triggerFullRefresh() }
     @objc private func menuQuit() { NSApp.terminate(nil) }

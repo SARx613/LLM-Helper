@@ -54,7 +54,7 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(width: 750, height: 590)
+        .frame(width: 820, height: 640)
     }
 }
 
@@ -406,16 +406,18 @@ private struct ComparatorSettingsTab: View {
     @EnvironmentObject var settings: AppSettings
 
     private let candidates: [(Provider, String, String)] = [
-        (.claude, "claude-opus-5-5", "Claude Opus 5.5"),
-        (.claude, "claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        (.claude, "claude-opus-5-6", "Claude Opus 5.6"),
+        (.claude, "claude-sonnet-5-6", "Claude Sonnet 5.6"),
         (.claude, "claude-haiku-5-5", "Claude Haiku 5.5"),
+        (.gemini, "gemini-4-carbon", "Gemini 4 Carbon"),
         (.gemini, "gemini-4-neon", "Gemini 4 Neon"),
         (.gemini, "gemini-4-hydrogen", "Gemini 4 Hydrogen"),
         (.gemini, "gemini-3.8-flash", "Gemini 3.8 Flash"),
-        (.openai, "gpt-6.2-astra", "GPT-6.2 Astra"),
+        (.openai, "gpt-6.3-astra", "GPT-6.3 Astra"),
         (.openai, "gpt-6.2-sol", "GPT-6.2 Sol"),
+        (.openai, "gpt-6.1-terra", "GPT-6.1 Terra"),
         (.openai, "gpt-6-luna", "GPT-6 Luna"),
-        (.mistral, "mistral-large-latest", "Mistral Large"),
+        (.mistral, "mistral-large-3", "Mistral Large 3"),
     ]
 
     var body: some View {

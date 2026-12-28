@@ -12,6 +12,7 @@ final class AppActions: ObservableObject {
     var importBrowserCookies: () async -> Int = { 0 }
     var openSettings: () -> Void = {}
     var openNews: () -> Void = {}
+    var openBenchmarks: () -> Void = {}
     var openDataFolder: () -> Void = {}
     var toggleLaunchAtLogin: () -> Void = {}
     var isLaunchAtLogin: () -> Bool = { false }
@@ -113,6 +114,18 @@ struct PopoverView: View {
             .help("Actualités IA, builders & modèles")
 
             Button {
+                actions.openBenchmarks()
+            } label: {
+                Image(systemName: "chart.xyaxis.line")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Benchmarks & comparateur de modèles")
+
+            Button {
                 actions.refresh()
             } label: {
                 Image(systemName: "arrow.clockwise")
@@ -144,6 +157,7 @@ struct PopoverView: View {
                     settings.lastSeenNewsCount = news.items.count
                     actions.openNews()
                 }
+                Button("Benchmarks & modèles…") { actions.openBenchmarks() }
                 Button("Paramètres…") { actions.openSettings() }
                 Button("Actualiser") { actions.refresh() }
                 Divider()
@@ -251,22 +265,23 @@ struct RecommendationBanner: View {
     let rec: AccountRecommendation
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 6) {
             Image(systemName: "sparkles").font(.system(size: 10.5, weight: .bold)).foregroundStyle(rec.provider.color)
             Text("Recommandé :")
                 .font(.system(size: 10.5)).foregroundStyle(.secondary)
             Text(settings.maskLabel(rec.label))
                 .font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
-            Spacer()
-            Text("\(Int(rec.freePercent.rounded())) % libre")
+            Spacer(minLength: 4)
+            Text("\(Int(rec.freePercent.rounded())) % \(rec.windowLabel) libre")
                 .font(.system(size: 10, weight: .bold, design: .rounded))
                 .foregroundStyle(rec.provider.color)
             if let note = rec.resetNote {
-                Text("· \(note)").font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                Text("· \(note)").font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 11).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(rec.provider.color.opacity(0.09)))
+        .help(rec.reason)
     }
 }
 
