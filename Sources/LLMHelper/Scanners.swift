@@ -86,6 +86,7 @@ final class ClaudeScanner {
         ]
         let fm = FileManager.default
         for path in tailer.files(in: roots) {
+            let projectName = Self.projectName(from: path)
             let attrs = try? fm.attributesOfItem(atPath: path)
             let mtime = attrs?[.modificationDate] as? Date
             let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
@@ -94,7 +95,9 @@ final class ClaudeScanner {
                let cached = ScanCache.shared.lookup(path: path, mtime: mtime, size: size) {
                 seeded.insert(path)
                 tailer.setOffset(path, UInt64(size))
-                if !cached.isEmpty { emit(cached) }
+                if !cached.isEmpty {
+                    emit(cached.map { var e = $0; if e.project == nil { e.project = projectName }; return e })
+                }
                 continue
             }
 
@@ -113,11 +116,13 @@ final class ClaudeScanner {
                 let cwTotal = int(usage["cache_creation_input_tokens"])
                 var cw1h = 0
                 if let cc = usage["cache_creation"] as? [String: Any] { cw1h = int(cc["ephemeral_1h_input_tokens"]) }
+                let cwd = (obj["cwd"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent }
                 events.append(UsageEvent(
                     key: "c:\(mid):\(rid)", ts: ts, provider: .claude, source: .cli, model: model,
                     input: int(usage["input_tokens"]), output: int(usage["output_tokens"]),
                     cacheRead: int(usage["cache_read_input_tokens"]),
-                    cacheWrite: max(cwTotal - cw1h, 0), cacheWrite1h: cw1h))
+                    cacheWrite: max(cwTotal - cw1h, 0), cacheWrite1h: cw1h,
+                    project: (cwd?.isEmpty == false ? cwd : projectName)))
             }
             seeded.insert(path)
             if wasFromStart, let mtime {
@@ -125,6 +130,18 @@ final class ClaudeScanner {
             }
             if !events.isEmpty { emit(events) }
         }
+    }
+
+    private static func projectName(from path: String) -> String? {
+        if path.contains("local-agent-mode-sessions") { return "Cowork" }
+        let comps = path.split(separator: "/")
+        guard let idx = comps.firstIndex(of: "projects"), idx + 1 < comps.count else { return nil }
+        let slug = String(comps[idx + 1])
+        if let r = slug.range(of: "-Projets-") { return String(slug[r.upperBound...]).replacingOccurrences(of: "-", with: " ") }
+        if let r = slug.range(of: "-Projects-") { return String(slug[r.upperBound...]).replacingOccurrences(of: "-", with: " ") }
+        if let r = slug.range(of: "-Downloads-") { return String(slug[r.upperBound...]).replacingOccurrences(of: "-", with: " ") }
+        let parts = slug.split(separator: "-").filter { !$0.isEmpty }
+        return parts.last.map(String.init)
     }
 
     /// Repli local : lit le dernier relevé de quota enregistré par Claude Desktop (utile si Chrome est fermé).
@@ -398,6 +415,7 @@ enum SnapshotBuilder {
         let ranges = Period.allCases.map { ($0, $0.range(now: now)) }
         var snap = Snapshot()
         var perModel: [Period: [String: ModelStat]] = [:]
+        var perProject: [Period: [String: ProjectStat]] = [:]
 
         var hourlyTodayCost: [Provider: [Int: Double]] = [:]
         var hourlyTodayTok: [Provider: [Int: Int]] = [:]
@@ -408,14 +426,17 @@ enum SnapshotBuilder {
         var monthlyCost: [Provider: [Date: Double]] = [:]
         var monthlyTokens: [Provider: [Date: Int]] = [:]
         var monthlyTotals: [Provider: (cost: Double, tokens: Int)] = [:]
+        var thisMonthTotal = 0.0
 
         for e in events where isValidEvent(e) {
             let cost = pricing.cost(of: e) * (e.source == .web ? (webFactor[e.provider] ?? 1) : 1)
+            let savings = pricing.cacheSavings(of: e)
             for (period, (start, end)) in ranges where e.ts >= start && e.ts < end {
                 var s = snap.summaries[period, default: Summary()]
                 var ps = s.providers[e.provider, default: ProviderSummary()]
                 ps.totals.add(e)
                 ps.cost += cost
+                ps.cacheSavings += savings
                 switch e.source {
                 case .cli, .ide: ps.cliCost += cost; ps.cliTokens += e.totalTokens
                 case .web: ps.webCost += cost; ps.webTokens += e.totalTokens
@@ -430,6 +451,25 @@ enum SnapshotBuilder {
                 ms.totals.add(e)
                 ms.cost += cost
                 perModel[period, default: [:]][mk] = ms
+
+                let projName: String = {
+                    if let p = e.project, !p.isEmpty { return p }
+                    switch e.source {
+                    case .ide: return e.provider == .gemini ? "Antigravity" : "IDE"
+                    case .web: return "\(e.provider.shortName) Web"
+                    case .remote: return "Claude Code Web"
+                    case .cli: return "\(e.provider.shortName) CLI"
+                    }
+                }()
+                var pr = perProject[period, default: [:]][projName] ?? ProjectStat(name: projName)
+                pr.tokens += e.totalTokens
+                pr.cost += cost
+                pr.providers.insert(e.provider)
+                perProject[period, default: [:]][projName] = pr
+            }
+
+            if e.ts >= thisMonthStart {
+                thisMonthTotal += cost
             }
 
             if e.ts >= todayStart && e.ts < cal.date(byAdding: .day, value: 1, to: todayStart)! {
@@ -465,6 +505,10 @@ enum SnapshotBuilder {
                 snap.summaries[period]?.providers[p]?.models.sort { $0.cost > $1.cost }
             }
         }
+        for (period, projects) in perProject {
+            snap.summaries[period]?.projects = projects.values.sorted { $0.cost > $1.cost }
+        }
+        snap.thisMonthCost = thisMonthTotal
         for p in Provider.allCases {
             snap.hourlyToday[p] = (0..<24).map { h in
                 ChartBucket(id: "t\(h)", label: "\(h) h", cost: hourlyTodayCost[p]?[h] ?? 0, tokens: hourlyTodayTok[p]?[h] ?? 0)

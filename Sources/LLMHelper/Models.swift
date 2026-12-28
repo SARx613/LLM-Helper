@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum Provider: String, CaseIterable, Codable, Identifiable {
-    case claude, openai, gemini, mistral
+    case claude, openai, gemini, mistral, openrouter
 
     var id: String { rawValue }
 
@@ -11,6 +11,7 @@ enum Provider: String, CaseIterable, Codable, Identifiable {
         case .openai: return "ChatGPT · Codex"
         case .gemini: return "Gemini"
         case .mistral: return "Mistral"
+        case .openrouter: return "OpenRouter"
         }
     }
 
@@ -20,6 +21,7 @@ enum Provider: String, CaseIterable, Codable, Identifiable {
         case .openai: return "OpenAI"
         case .gemini: return "Gemini"
         case .mistral: return "Mistral"
+        case .openrouter: return "OpenRouter"
         }
     }
 
@@ -29,6 +31,7 @@ enum Provider: String, CaseIterable, Codable, Identifiable {
         case .openai: return Color(red: 0.06, green: 0.64, blue: 0.50)
         case .gemini: return Color(red: 0.26, green: 0.52, blue: 0.96)
         case .mistral: return Color(red: 0.96, green: 0.72, blue: 0.10)
+        case .openrouter: return Color(red: 0.58, green: 0.38, blue: 0.95)
         }
     }
 
@@ -38,6 +41,7 @@ enum Provider: String, CaseIterable, Codable, Identifiable {
         case .openai: return "hexagon"
         case .gemini: return "sparkle"
         case .mistral: return "wind"
+        case .openrouter: return "arrow.triangle.branch"
         }
     }
 
@@ -48,6 +52,7 @@ enum Provider: String, CaseIterable, Codable, Identifiable {
         case .openai: return "gpt-5.4"
         case .gemini: return "gemini-4-neon"
         case .mistral: return "mistral-large-latest"
+        case .openrouter: return "openai/gpt-5.4"
         }
     }
 }
@@ -73,6 +78,7 @@ struct UsageEvent: Codable {
     var conv: String?        // web uniquement
     var ctx: Int?            // web uniquement : contexte cumulé après cet échange
     var inferredCost: Double? = nil   // remote uniquement : coût déduit du delta de quota %
+    var project: String? = nil        // dossier / nom du projet (CLI / IDE)
 
     var totalTokens: Int { input + output + cacheRead + cacheWrite + cacheWrite1h }
 }
@@ -102,9 +108,10 @@ struct LimitBreakdownRow: Codable, Identifiable {
 }
 
 struct QuotaCreditInfo: Codable {
-    var label: String             // ex. « Crédits extra », « Crédits Antigravity »
-    var detail: String            // ex. « 500 prompt · 100 flow » ou « $12.50 / $50 »
+    var label: String             // ex. « Crédits extra », « Solde OpenRouter »
+    var detail: String            // ex. « $12.50 / $50 » ou « 500 AI credits »
     var isAvailable: Bool = true
+    var isLegacyHint: Bool = false // true pour les compteurs statiques Codeium (affichés seulement en détail)
 }
 
 struct LimitWindow: Codable, Identifiable {
@@ -118,6 +125,10 @@ struct LimitWindow: Codable, Identifiable {
     func effectivePercent(now: Date = Date()) -> Double {
         if let r = resetsAt, r < now { return 0 }   // fenêtre déjà réinitialisée
         return min(max(usedPercent, 0), 100)
+    }
+
+    func remainingPercent(now: Date = Date()) -> Double {
+        max(0, 100 - effectivePercent(now: now))
     }
 
     /// Durée théorique de la fenêtre pour le calcul du rythme (pace).
@@ -155,6 +166,7 @@ struct AccountLimitsSnapshot: Codable, Identifiable {
     var label: String
     var limits: ProviderLimits
     var isLocalAuto: Bool = false
+    var provider: Provider? = nil
 }
 
 enum Period: String, CaseIterable, Identifiable {
@@ -191,6 +203,14 @@ struct ModelStat: Identifiable {
     var cost = 0.0
 }
 
+struct ProjectStat: Identifiable {
+    var id: String { name }
+    let name: String
+    var tokens: Int = 0
+    var cost: Double = 0
+    var providers: Set<Provider> = []
+}
+
 struct ProviderSummary {
     var totals = Totals()
     var cost = 0.0
@@ -200,14 +220,33 @@ struct ProviderSummary {
     var cliTokens = 0
     var webTokens = 0
     var remoteTokens = 0
+    var cacheSavings = 0.0
     var models: [ModelStat] = []
     var last: Date?
+
+    var cacheHitRate: Double {
+        let denom = totals.input + totals.cacheRead + totals.cacheWrite
+        guard denom > 0 else { return 0 }
+        return Double(totals.cacheRead) / Double(denom) * 100
+    }
 }
 
 struct Summary {
     var providers: [Provider: ProviderSummary] = [:]
+    var projects: [ProjectStat] = []
     var total: Double { providers.values.reduce(0) { $0 + $1.cost } }
     var totalTokens: Int { providers.values.reduce(0) { $0 + $1.totals.all } }
+    var totalCacheSavings: Double { providers.values.reduce(0) { $0 + $1.cacheSavings } }
+    var aggregateTotals: Totals {
+        var t = Totals()
+        for ps in providers.values {
+            t.input += ps.totals.input
+            t.output += ps.totals.output
+            t.cacheRead += ps.totals.cacheRead
+            t.cacheWrite += ps.totals.cacheWrite
+        }
+        return t
+    }
 }
 
 struct ChartBucket: Identifiable {
@@ -231,6 +270,7 @@ struct Snapshot {
     var daily: [Provider: [DayCost]] = [:]
     var monthly: [Provider: [ChartBucket]] = [:]
     var monthlyAllTotal: [Provider: (cost: Double, tokens: Int)] = [:]
+    var thisMonthCost: Double = 0
     static let empty = Snapshot()
 }
 
@@ -251,9 +291,11 @@ enum AppPaths {
     static var scanCache: URL { support.appendingPathComponent("scan-cache.json") }
     static var limitsFile: URL { support.appendingPathComponent("limits.json") }
     static var accountsLimitsFile: URL { support.appendingPathComponent("accounts-limits.json") }
+    static var accountsFile: URL { support.appendingPathComponent("accounts.json") }
     static var claudeAccountsFile: URL { support.appendingPathComponent("claude-accounts.json") }
     static var calibrationFile: URL { support.appendingPathComponent("calibration.json") }
     static var litellm: URL { support.appendingPathComponent("litellm.json") }
+    static var newsFile: URL { support.appendingPathComponent("news.json") }
     static var extensionDir: URL { support.appendingPathComponent("extension", isDirectory: true) }
 }
 
@@ -270,7 +312,6 @@ enum Fmt {
 
     static func cost(_ v: Double) -> String {
         if v >= 100 { return String(format: "$%.0f", v) }
-        if v >= 1 { return String(format: "$%.2f", v) }
         if v > 0 { return String(format: "$%.2f", v) }
         return "$0"
     }
@@ -296,11 +337,7 @@ enum Fmt {
         let cal = Calendar.current
         let f = DateFormatter()
         f.locale = Locale(identifier: "fr_FR")
-        if cal.isDate(date, inSameDayAs: now) {
-            f.dateFormat = "HH:mm"
-        } else {
-            f.dateFormat = "EEE HH:mm"
-        }
+        f.dateFormat = cal.isDate(date, inSameDayAs: now) ? "HH:mm" : "EEE HH:mm"
         return f.string(from: date)
     }
 

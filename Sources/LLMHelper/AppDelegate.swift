@@ -3,8 +3,7 @@ import SwiftUI
 import Combine
 import ServiceManagement
 
-/// Sérialise les passes de scan (tout en parallélisant les scanners au sein d'une passe)
-/// pour éviter tout accès concurrent aux offsets de fichiers lors d'une actualisation manuelle.
+/// Sérialise les passes de scan (tout en parallélisant les scanners au sein d'une passe).
 private actor ScanCoordinator {
     private let claude = ClaudeScanner()
     private let codex = CodexScanner()
@@ -14,25 +13,31 @@ private actor ScanCoordinator {
     private let agyReader = AntigravityReader()
     private let claudeOAuth = ClaudeOAuthReader()
     private let claudeCookie = ClaudeCookieReader()
+    private let universalReader = UniversalAccountReader()
+    private let statusMonitor = ProviderStatusMonitor()
 
     struct Result {
         var codex: ProviderLimits?
         var geminiAccounts: [AccountLimitsSnapshot] = []
         var claudeOAuth: ProviderLimits?
         var claudeCookieAccounts: [AccountLimitsSnapshot] = []
+        var extraAccounts: [AccountLimitsSnapshot] = []
         var claudeDesktopFallback: ProviderLimits?
+        var health: [Provider: ProviderHealth]?
     }
 
-    func testClaudeAccount(id: String, label: String, cookie: String) async throws -> ProviderLimits {
-        await claudeCookie.invalidateCache(accountId: id)
-        return try await claudeCookie.fetchAccount(id: id, label: label, cookie: cookie)
+    func testAccount(_ acc: SavedAccount) async throws -> ProviderLimits {
+        if acc.provider == .claude && acc.authKind == .cookie {
+            await claudeCookie.invalidateCache(accountId: acc.id)
+        }
+        return try await universalReader.fetch(acc, claudeReader: claudeCookie)
     }
 
     func invalidateClaudeCookie(accountId: String? = nil) async {
         await claudeCookie.invalidateCache(accountId: accountId)
     }
 
-    func run(fetchLimits: Bool, forceRefresh: Bool = false, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> Result {
+    func run(fetchLimits: Bool, fetchHealth: Bool, forceRefresh: Bool = false, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> Result {
         nonisolated(unsafe) let c = claude
         nonisolated(unsafe) let x = codex
         nonisolated(unsafe) let g = gemini
@@ -41,12 +46,16 @@ private actor ScanCoordinator {
         let reader = agyReader
         let oauthReader = claudeOAuth
         let cookieReader = claudeCookie
+        let uniReader = universalReader
+        let healthMon = statusMonitor
 
         var out = Result()
         enum TaskResult {
             case gemini([AccountLimitsSnapshot])
             case claudeOAuth(ProviderLimits)
             case claudeCookies([AccountLimitsSnapshot])
+            case extra([AccountLimitsSnapshot])
+            case health([Provider: ProviderHealth])
         }
 
         await withTaskGroup(of: TaskResult?.self) { group in
@@ -61,14 +70,22 @@ private actor ScanCoordinator {
                     return accs.isEmpty ? nil : .gemini(accs)
                 }
                 group.addTask {
-                    if let l = await oauthReader.fetchLimits(force: forceRefresh) {
-                        return .claudeOAuth(l)
-                    }
+                    if let l = await oauthReader.fetchLimits(force: forceRefresh) { return .claudeOAuth(l) }
                     return nil
                 }
                 group.addTask {
                     let accs = await cookieReader.fetchAllAccounts()
                     return accs.isEmpty ? nil : .claudeCookies(accs)
+                }
+                group.addTask {
+                    let accs = await uniReader.fetchAllNonClaude(claudeReader: cookieReader)
+                    return accs.isEmpty ? nil : .extra(accs)
+                }
+            }
+            if fetchHealth {
+                group.addTask {
+                    let h = await healthMon.checkAll()
+                    return h.isEmpty ? nil : .health(h)
                 }
             }
             for await res in group {
@@ -76,6 +93,8 @@ private actor ScanCoordinator {
                 case .gemini(let accs): out.geminiAccounts = accs
                 case .claudeOAuth(let l): out.claudeOAuth = l
                 case .claudeCookies(let accs): out.claudeCookieAccounts = accs
+                case .extra(let accs): out.extraAccounts = accs
+                case .health(let h): out.health = h
                 case nil: break
                 }
             }
@@ -92,12 +111,16 @@ private actor ScanCoordinator {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let store = UsageStore()
+    let settings = AppSettings.shared
+    let news = ModelNewsStore.shared
     let awake = AwakeManager()
     let actions = AppActions()
     let updater = AppUpdater()
     private let server = LocalServer()
+    private let desktopWidget = DesktopWidgetController()
 
     private var statusItem: NSStatusItem!
+    private var settingsWindow: NSWindow?
     private let popover = NSPopover()
     private var clickOutsideMonitor: Any?
     private var escapeMonitor: Any?
@@ -123,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         Task.detached(priority: .background) {
             await PricingBook.shared.refreshRemote()
+            await ModelNewsStore.shared.refreshFeeds()
             await MainActor.run { self.store.forceRecompute() }
         }
 
@@ -131,7 +155,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.updater.checkForUpdates(silent: true)
         }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 4 * 3600, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.updater.checkForUpdates(silent: true) }
+            Task { @MainActor in
+                self?.updater.checkForUpdates(silent: true)
+                await PricingBook.shared.refreshRemote()
+                await ModelNewsStore.shared.refreshFeeds()
+            }
         }
 
         store.objectWillChange
@@ -142,6 +170,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.updateLabel() }
             .store(in: &cancellables)
+        settings.objectWillChange
+            .debounce(for: .milliseconds(120), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.updateLabel()
+                self.desktopWidget.setVisible(self.settings.showDesktopWidget, store: self.store, settings: self.settings) {
+                    self.showPopover()
+                }
+                self.syncHotKey()
+            }
+            .store(in: &cancellables)
+
         labelTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -153,6 +193,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.updateLabel()
             }
         }
+        syncHotKey()
+        desktopWidget.setVisible(settings.showDesktopWidget, store: store, settings: settings) { [weak self] in
+            self?.showPopover()
+        }
         updateLabel()
 
         if showOnLaunch {
@@ -162,15 +206,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         removePopoverMonitors()
+        GlobalHotKey.shared.unregister()
         awake.terminate()
+    }
+
+    private func syncHotKey() {
+        GlobalHotKey.shared.register(enabled: settings.globalHotKeyEnabled) { [weak self] in
+            guard let self else { return }
+            if self.popover.isShown { self.popover.performClose(nil) }
+            else { self.showPopover() }
+        }
     }
 
     // MARK: - Setup
 
-    /// Menu Édition minimal pour que ⌘C / ⌘V / ⌘X / ⌘A fonctionnent dans les champs texte (app sans storyboard).
     private func setupMainMenu() {
         let mainMenu = NSMenu()
         let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let settingsItem = NSMenuItem(title: "Paramètres…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
         let editItem = NSMenuItem()
@@ -188,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func setupActions() {
         actions.quit = { NSApp.terminate(nil) }
         actions.refresh = { [weak self] in self?.triggerFullRefresh() }
+        actions.openSettings = { [weak self] in self?.openSettingsWindow() }
         actions.checkUpdates = { [weak self] in self?.updater.checkForUpdates(silent: false) }
         actions.openDataFolder = { NSWorkspace.shared.open(AppPaths.support) }
         actions.isLaunchAtLogin = { SMAppService.mainApp.status == .enabled }
@@ -204,32 +262,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.store.forceRecompute()
         }
         actions.installExtension = { [weak self] in self?.openExtensionInstall() }
-        actions.saveClaudeAccount = { [weak self] label, raw in
-            guard let self else { return .failure(ClaudeCookieError.invalidResponse) }
-            guard let acc = ClaudeCookieStore.upsertAccount(label: label, rawCookie: raw) else {
-                return .failure(ClaudeCookieError.missingCookie)
+        actions.saveAccount = { [weak self] provider, label, authKind, raw in
+            guard let self else { return .failure(AccountReaderError.network("App fermée")) }
+            guard let acc = AccountsStore.upsert(provider: provider, label: label, authKind: authKind, rawSecret: raw) else {
+                return .failure(AccountReaderError.invalidCredentials)
             }
-            self.store.reloadClaudeAccounts()
+            self.store.reloadAccounts()
             do {
-                let limits = try await self.scanner.testClaudeAccount(id: acc.id, label: acc.label, cookie: acc.cookie)
-                self.store.upsertAccountLimits(.claude, AccountLimitsSnapshot(id: acc.id, label: acc.label, limits: limits, isLocalAuto: false))
-                self.store.setLimits(.claude, limits)
+                let limits = try await self.scanner.testAccount(acc)
+                self.store.upsertAccountLimits(provider, AccountLimitsSnapshot(id: acc.id, label: acc.label, limits: limits, isLocalAuto: false, provider: provider))
+                self.store.setLimits(provider, limits)
                 self.updateLabel()
                 return .success(limits)
             } catch {
                 return .failure(error)
             }
         }
-        actions.removeClaudeAccount = { [weak self] id in
+        actions.removeSavedAccount = { [weak self] id in
             guard let self else { return }
-            ClaudeCookieStore.removeAccount(id: id)
-            self.store.removeAccountLimits(provider: .claude, id: id)
-            self.store.reloadClaudeAccounts()
-            Task { await self.scanner.invalidateClaudeCookie(accountId: id) }
+            let acc = self.store.savedAccounts.first { $0.id == id }
+            AccountsStore.remove(id: id)
+            if let acc {
+                self.store.removeAccountLimits(provider: acc.provider, id: id)
+            }
+            self.store.reloadAccounts()
+            if acc?.provider == .claude {
+                Task { await self.scanner.invalidateClaudeCookie(accountId: id) }
+            }
+            self.updateLabel()
         }
         actions.removeAccountSnapshot = { [weak self] provider, id in
             self?.store.removeAccountLimits(provider: provider, id: id)
+            self?.updateLabel()
         }
+        actions.importBrowserCookies = { [weak self] in
+            guard let self else { return 0 }
+            let found = await Task.detached(priority: .userInitiated) { BrowserCookieImporter.scanAll() }.value
+            var imported = 0
+            for item in found {
+                let alreadyExists = self.store.savedAccounts.contains {
+                    $0.provider == item.provider && $0.secret == item.cookieValue
+                }
+                if alreadyExists { continue }
+                guard let acc = AccountsStore.upsert(provider: item.provider, label: item.label, authKind: .cookie, rawSecret: item.cookieValue) else { continue }
+                if let limits = try? await self.scanner.testAccount(acc) {
+                    self.store.upsertAccountLimits(item.provider, AccountLimitsSnapshot(id: acc.id, label: acc.label, limits: limits, isLocalAuto: false, provider: item.provider))
+                    imported += 1
+                } else {
+                    AccountsStore.remove(id: acc.id)
+                }
+            }
+            self.store.reloadAccounts()
+            self.updateLabel()
+            return imported
+        }
+    }
+
+    func openSettingsWindow() {
+        if popover.isShown { popover.performClose(nil) }
+        if settingsWindow == nil {
+            let view = SettingsView()
+                .environmentObject(store)
+                .environmentObject(settings)
+                .environmentObject(actions)
+                .environmentObject(updater)
+            let host = NSHostingController(rootView: view)
+            let win = NSWindow(contentViewController: host)
+            win.title = "Paramètres — LLM Helper"
+            win.styleMask = [.titled, .closable, .miniaturizable]
+            win.isReleasedWhenClosed = false
+            win.center()
+            settingsWindow = win
+        }
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func setupStatusItem() {
@@ -248,6 +354,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
         let root = PopoverView()
             .environmentObject(store)
+            .environmentObject(settings)
+            .environmentObject(news)
             .environmentObject(awake)
             .environmentObject(actions)
             .environmentObject(updater)
@@ -278,9 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let m = escapeMonitor { NSEvent.removeMonitor(m); escapeMonitor = nil }
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        removePopoverMonitors()
-    }
+    func popoverDidClose(_ notification: Notification) { removePopoverMonitors() }
 
     private func startServer() {
         server.onMessage = { [weak self] msg in
@@ -296,27 +402,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Scan & actualisation temps réel
 
-    private func runScanPass(fetchLimits: Bool, forceRefresh: Bool = false) async {
+    private func runScanPass(fetchLimits: Bool, fetchHealth: Bool, forceRefresh: Bool = false) async {
         let store = self.store
         let existingClaude = await MainActor.run { store.limits[.claude] }
         let emit: @Sendable ([UsageEvent]) -> Void = { evs in
             Task { @MainActor in store.ingest(evs) }
         }
-        let res = await scanner.run(fetchLimits: fetchLimits, forceRefresh: forceRefresh, existingClaudeLimits: existingClaude, emit: emit)
+        let res = await scanner.run(fetchLimits: fetchLimits, fetchHealth: fetchHealth, forceRefresh: forceRefresh, existingClaudeLimits: existingClaude, emit: emit)
         await MainActor.run {
+            if let h = res.health { store.setHealth(h) }
             if let l = res.codex { store.setLimits(.openai, l) }
-            for acc in res.geminiAccounts {
-                store.upsertAccountLimits(.gemini, acc)
-            }
-            if let primary = res.geminiAccounts.first {
-                store.setLimits(.gemini, primary.limits)
-            }
+            for acc in res.geminiAccounts { store.upsertAccountLimits(.gemini, acc) }
+            if let primary = res.geminiAccounts.first { store.setLimits(.gemini, primary.limits) }
             if let oauth = res.claudeOAuth {
-                store.upsertAccountLimits(.claude, AccountLimitsSnapshot(id: "oauth:claude-code", label: "Claude Code", limits: oauth, isLocalAuto: true))
+                store.upsertAccountLimits(.claude, AccountLimitsSnapshot(id: "oauth:claude-code", label: "Claude Code", limits: oauth, isLocalAuto: true, provider: .claude))
                 store.setLimits(.claude, oauth)
             }
-            for acc in res.claudeCookieAccounts {
-                store.upsertAccountLimits(.claude, acc)
+            for acc in res.claudeCookieAccounts { store.upsertAccountLimits(.claude, acc) }
+            for acc in res.extraAccounts {
+                if let p = acc.provider { store.upsertAccountLimits(p, acc) }
             }
             if res.claudeOAuth == nil, let firstCookie = res.claudeCookieAccounts.first {
                 store.setLimits(.claude, firstCookie.limits)
@@ -333,8 +437,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             var tick = 0
             while !Task.isCancelled {
                 guard let self else { break }
-                let doLimits = (tick % 10 == 0)
-                await self.runScanPass(fetchLimits: doLimits)
+                let doLimits = (tick % 10 == 0)    // ~30 s
+                let doHealth = (tick % 200 == 0)   // ~10 min
+                await self.runScanPass(fetchLimits: doLimits, fetchHealth: doHealth)
                 if first {
                     await MainActor.run { store.finishFirstScan() }
                     first = false
@@ -353,7 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            await self.runScanPass(fetchLimits: true, forceRefresh: true)
+            await self.runScanPass(fetchLimits: true, fetchHealth: true, forceRefresh: true)
             await MainActor.run {
                 self.store.forceRecompute()
                 self.updateLabel()
@@ -387,7 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    // MARK: - Barre de menus (icône unique, clic droit = Capot fermé)
+    // MARK: - Barre de menus
 
     @objc private func statusClicked(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else { return }
@@ -441,6 +546,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             menu.addItem(custom)
         }
         menu.addItem(.separator())
+        let settingsItem = NSMenuItem(title: "Paramètres…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
         let refreshItem = NSMenuItem(title: "Actualiser", action: #selector(menuRefresh), keyEquivalent: "r")
         refreshItem.target = self
         menu.addItem(refreshItem)
@@ -453,14 +561,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem.menu = nil
     }
 
-    @objc private func menuStart(_ sender: NSMenuItem) {
-        let dur = (sender.representedObject as? NSNumber)?.doubleValue
-        awake.start(duration: dur)
-    }
-
+    @objc private func menuStart(_ sender: NSMenuItem) { awake.start(duration: (sender.representedObject as? NSNumber)?.doubleValue) }
     @objc private func menuExtend30() { awake.extend(by: 1800) }
     @objc private func menuStop() { awake.stop() }
     @objc private func menuConfigureLid() { awake.installLidHelper() }
+    @objc private func menuOpenSettings() { openSettingsWindow() }
     @objc private func menuRefresh() { triggerFullRefresh() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 
@@ -485,7 +590,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func updateLabel() {
         guard let button = statusItem.button else { return }
         let today = store.snapshot.summaries[.today] ?? Summary()
-        let week = store.snapshot.summaries[.week] ?? Summary()
         var badges: [MenuBadge] = []
         var tips: [String] = []
         func tag(_ label: String) -> String {
@@ -496,44 +600,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return String(label.prefix(3))
         }
         func tipLine(_ w: LimitWindow) -> String {
+            let pct = settings.showRemainingPercent ? w.remainingPercent() : w.effectivePercent()
+            let word = settings.showRemainingPercent ? "restant" : "utilisé"
             let reset = w.resetsAt.map { " · reset dans \(Fmt.countdown(to: $0)) (\(Fmt.resetClock($0)))" } ?? ""
-            return "  \(w.label) : \(Int(w.effectivePercent().rounded())) % utilisé\(reset)"
+            return "  \(w.label) : \(Int(pct.rounded())) % \(word)\(reset)"
         }
-        for p in Provider.allCases {
-            guard store.isConnected(p) else { continue }
-            if let l = store.limits[p], !l.windows.isEmpty {
-                let sourceWindows: [LimitWindow]
-                if p == .gemini, l.windows.contains(where: { $0.group == "Gemini" }) {
-                    sourceWindows = l.windows.filter { $0.group == "Gemini" }
-                } else {
-                    sourceWindows = l.windows
-                }
-                var rows: [(pct: Double, tag: String)] = sourceWindows.map { ($0.effectivePercent(), tag($0.label)) }
-                rows.sort { a, b in
-                    let rank: (String) -> Int = { $0 == "5h" ? 0 : ($0 == "7j" ? 1 : 2) }
-                    return rank(a.tag) < rank(b.tag)
-                }
-                let shown = Array(rows.prefix(2))
-                badges.append(MenuBadge(id: p.rawValue, symbol: p.symbol,
-                                        lines: shown.map { "\(Int($0.pct.rounded()))%" }, tags: shown.map { $0.tag }))
-                tips.append(p.name + (l.source == "antigravity" ? " (Antigravity)" : "") + "\n" + l.windows.map(tipLine).joined(separator: "\n"))
-            } else if (week.providers[p]?.cost ?? 0) > 0 {
-                let t = today.providers[p]
-                badges.append(MenuBadge(id: p.rawValue, symbol: p.symbol,
-                                        lines: [Fmt.barCost(t?.cost ?? 0), Fmt.tokens(t?.totals.all ?? 0).replacingOccurrences(of: " ", with: "")],
-                                        tags: ["auj.", "tok."]))
-                tips.append("\(p.name) : \(Fmt.cost(t?.cost ?? 0)) aujourd'hui")
+
+        // Sélection des comptes selon les préférences (Auto / 1..4 / Tous, épinglés ou plus urgents)
+        var candidates = store.allAccountSnapshots()
+        if settings.menuBarSelectionMode == .pinned && !settings.pinnedAccountIds.isEmpty {
+            candidates = candidates.filter { settings.isPinned($0.id) }
+        } else {
+            // Mode auto : priorité aux comptes avec de vraies fenêtres, triés par % utilisé décroissant
+            candidates.sort { a, b in
+                let aMax = a.limits.windows.map { $0.effectivePercent() }.max() ?? 0
+                let bMax = b.limits.windows.map { $0.effectivePercent() }.max() ?? 0
+                if abs(aMax - bMax) > 1 { return aMax > bMax }
+                return (a.provider?.rawValue ?? "") < (b.provider?.rawValue ?? "")
             }
         }
+        let maxCount = settings.menuBarMaxAccounts == 0 ? 2 : settings.menuBarMaxAccounts
+        let selected = Array(candidates.prefix(maxCount))
+
+        for acc in selected {
+            guard let p = acc.provider else { continue }
+            let sourceWindows: [LimitWindow] = {
+                if p == .gemini, acc.limits.windows.contains(where: { $0.group == "Gemini" }) {
+                    return acc.limits.windows.filter { $0.group == "Gemini" }
+                }
+                return acc.limits.windows
+            }()
+            var rows: [(pct: Double, tag: String)] = sourceWindows.map {
+                (settings.showRemainingPercent ? $0.remainingPercent() : $0.effectivePercent(), tag($0.label))
+            }
+            rows.sort { a, b in
+                let rank: (String) -> Int = { $0 == "5h" ? 0 : ($0 == "7j" ? 1 : 2) }
+                return rank(a.tag) < rank(b.tag)
+            }
+            let shown = Array(rows.prefix(2))
+            badges.append(MenuBadge(id: acc.id, symbol: p.symbol,
+                                    lines: shown.map { "\(Int($0.pct.rounded()))%" },
+                                    tags: shown.map { $0.tag },
+                                    providerId: p.rawValue))
+            let title = settings.maskLabel(acc.label)
+            tips.append("\(p.name) · \(title)\n" + acc.limits.windows.map(tipLine).joined(separator: "\n"))
+        }
+
         if awake.isActive {
             let t = awake.endDate.map { Fmt.clock(Int($0.timeIntervalSinceNow)) } ?? "∞"
             tips.append("Capot fermé actif : \(t)")
         }
-        tips.append("Total aujourd'hui : \(Fmt.cost(today.total))\nClic droit : Capot fermé")
-        let label = MenuBarLabel(badges: badges, cost: badges.isEmpty ? Fmt.barCost(today.total) : nil, lidActive: awake.isActive)
-        let sig = badges.map { $0.id + $0.lines.joined() + $0.tags.joined() }.joined()
-            + (badges.isEmpty ? Fmt.barCost(today.total) : "")
-            + (awake.isActive ? "LID1" : "LID0")
+        tips.append("Total aujourd'hui : \(settings.maskCost(Fmt.cost(today.total)))\nClic droit : Capot fermé · ⌥⌘L")
+        let label = MenuBarLabel(
+            badges: badges,
+            cost: badges.isEmpty ? settings.maskCost(Fmt.barCost(today.total)) : nil,
+            lidActive: awake.isActive
+        )
+        var sigParts = badges.map { $0.id + $0.lines.joined() + $0.tags.joined() }
+        if badges.isEmpty { sigParts.append(settings.maskCost(Fmt.barCost(today.total))) }
+        sigParts.append(awake.isActive ? "LID1" : "LID0")
+        sigParts.append(settings.showRemainingPercent ? "REM" : "USED")
+        sigParts.append(settings.privacyMode ? "PRIV" : "PUB")
+        let sig = sigParts.joined(separator: "|")
         guard sig != lastLabelSignature else { return }
         lastLabelSignature = sig
 

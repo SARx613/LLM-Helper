@@ -1,18 +1,25 @@
 import Foundation
 import SwiftUI
 
+struct AccountRecommendation {
+    let provider: Provider
+    let label: String
+    let freePercent: Double
+    let resetNote: String?
+}
+
 @MainActor
 final class UsageStore: ObservableObject {
     @Published private(set) var snapshot = Snapshot.empty
     @Published private(set) var limits: [Provider: ProviderLimits] = [:]
     @Published private(set) var accountLimits: [Provider: [AccountLimitsSnapshot]] = [:]
+    @Published private(set) var health: [Provider: ProviderHealth] = [:]
     @Published private(set) var extensionLastSeen: Date?
     @Published private(set) var extensionVersion: String?
-    @Published var hasClaudeCookie: Bool = ClaudeCookieStore.isConfigured
-    @Published var claudeAccounts: [SavedClaudeAccount] = ClaudeCookieStore.loadAccounts()
+    @Published var savedAccounts: [SavedAccount] = AccountsStore.load()
+    @Published var hasClaudeCookie: Bool = !AccountsStore.accounts(for: .claude).isEmpty
     @Published private(set) var isScanning = true
 
-    /// Version de l'extension livrée avec cette version de l'app.
     static let bundledExtensionVersion: String = {
         let url = AppPaths.extensionDir.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: url),
@@ -38,14 +45,10 @@ final class UsageStore: ObservableObject {
     private var recomputeTask: Task<Void, Never>?
 
     private let encoder: JSONEncoder = {
-        let e = JSONEncoder()
-        e.dateEncodingStrategy = .iso8601
-        return e
+        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return e
     }()
     private let decoder: JSONDecoder = {
-        let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
-        return d
+        let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d
     }()
 
     init() {
@@ -66,10 +69,13 @@ final class UsageStore: ObservableObject {
 
     func finishFirstScan() {
         isScanning = false
-        for (p, l) in limits {
-            calibrateAndInfer(p, l)
-        }
+        for (p, l) in limits { calibrateAndInfer(p, l) }
         scheduleRecompute()
+    }
+
+    func setHealth(_ map: [Provider: ProviderHealth]) {
+        health = map
+        QuotaNotifier.shared.observeHealth(map)
     }
 
     func setLimits(_ provider: Provider, _ new: ProviderLimits) {
@@ -77,27 +83,28 @@ final class UsageStore: ObservableObject {
         limits[provider] = new
         saveLimits()
         lastUpdate = Date()
-        QuotaNotifier.shared.observe(provider: provider, limits: new)
+        QuotaNotifier.shared.observe(provider: provider, limits: new, accountLabel: new.accountLabel)
         if !isScanning {
             calibrateAndInfer(provider, new)
         }
     }
 
     func upsertAccountLimits(_ provider: Provider, _ snap: AccountLimitsSnapshot) {
+        var tagged = snap
+        tagged.provider = provider
         var list = accountLimits[provider] ?? []
-        if let idx = list.firstIndex(where: { $0.id == snap.id }) {
-            if list[idx].limits.updated <= snap.limits.updated {
-                list[idx] = snap
-            }
+        if let idx = list.firstIndex(where: { $0.id == tagged.id }) {
+            if list[idx].limits.updated <= tagged.limits.updated { list[idx] = tagged }
         } else {
-            list.append(snap)
+            list.append(tagged)
         }
         accountLimits[provider] = list
         saveAccountsLimits()
-        if let first = list.first, first.id == snap.id {
-            setLimits(provider, snap.limits)
+        QuotaNotifier.shared.observe(provider: provider, limits: tagged.limits, accountLabel: tagged.label)
+        if let first = list.first, first.id == tagged.id {
+            setLimits(provider, tagged.limits)
         } else if limits[provider] == nil {
-            setLimits(provider, snap.limits)
+            setLimits(provider, tagged.limits)
         }
     }
 
@@ -106,28 +113,106 @@ final class UsageStore: ObservableObject {
         list.removeAll { $0.id == id }
         accountLimits[provider] = list
         saveAccountsLimits()
+        if let first = list.first {
+            limits[provider] = first.limits
+            saveLimits()
+        }
     }
 
-    func reloadClaudeAccounts() {
-        claudeAccounts = ClaudeCookieStore.loadAccounts()
-        hasClaudeCookie = !claudeAccounts.isEmpty
+    func reloadAccounts() {
+        savedAccounts = AccountsStore.load()
+        hasClaudeCookie = savedAccounts.contains { $0.provider == .claude && $0.authKind == .cookie }
     }
 
-    /// Un service n'apparaît que s'il a de l'usage sur 30 jours ou une limite déjà entamée.
+    /// Liste unifiée de tous les comptes connus (auto + ajoutés manuellement) pour les réglages barre de menus.
+    func allAccountSnapshots() -> [AccountLimitsSnapshot] {
+        var out: [AccountLimitsSnapshot] = []
+        for p in Provider.allCases {
+            if let list = accountLimits[p], !list.isEmpty {
+                out.append(contentsOf: list.map { var s = $0; s.provider = p; return s })
+            } else if let l = limits[p], !l.windows.isEmpty {
+                out.append(AccountLimitsSnapshot(
+                    id: "\(p.rawValue):default",
+                    label: l.accountLabel ?? p.shortName,
+                    limits: l,
+                    isLocalAuto: true,
+                    provider: p
+                ))
+            }
+        }
+        return out
+    }
+
+    /// Routeur intelligent : recommande le meilleur compte/modèle avec le plus de marge disponible.
+    func recommendedAccount(now: Date = Date()) -> AccountRecommendation? {
+        let candidates = allAccountSnapshots().compactMap { snap -> AccountRecommendation? in
+            guard let p = snap.provider else { return nil }
+            if health[p]?.state == .outage { return nil }
+            let relevantWindows: [LimitWindow] = {
+                if p == .gemini, snap.limits.windows.contains(where: { $0.group == "Gemini" }) {
+                    return snap.limits.windows.filter { $0.group == "Gemini" }
+                }
+                return snap.limits.windows
+            }()
+            // Ignore les entrées « API active » sans véritable pourcentage
+            let real = relevantWindows.filter { $0.windowDuration != nil || $0.usedPercent > 0 }
+            guard !real.isEmpty else { return nil }
+            let maxUsed = real.map { $0.effectivePercent(now: now) }.max() ?? 100
+            let free = max(0, 100 - maxUsed)
+            guard free >= 10 else { return nil }
+            let soonestReset = real.compactMap(\.resetsAt).filter { $0 > now }.min()
+            let resetNote = soonestReset.map { "reset \(Fmt.countdown(to: $0, now: now))" }
+            return AccountRecommendation(provider: p, label: snap.label, freePercent: free, resetNote: resetNote)
+        }
+        guard candidates.count >= 2 else { return nil }
+        return candidates.max { a, b in
+            if abs(a.freePercent - b.freePercent) > 5 { return a.freePercent < b.freePercent }
+            return a.provider == .claude && b.provider != .claude
+        }
+    }
+
+    /// Un service n'apparaît que s'il a de l'usage sur 30 jours, une limite entamée, ou un compte enregistré.
     func isConnected(_ p: Provider) -> Bool {
         if (snapshot.summaries[.month]?.providers[p]?.totals.all ?? 0) > 0 { return true }
         if (snapshot.summaries[.month]?.providers[p]?.cost ?? 0) > 0 { return true }
         if let accounts = accountLimits[p], !accounts.isEmpty { return true }
+        if savedAccounts.contains(where: { $0.provider == p }) { return true }
         return limits[p]?.windows.contains { $0.effectivePercent() > 0 } ?? false
     }
 
-    /// Réponse JSON read-only pour `GET http://127.0.0.1:47821/status` (scripts / statuslines).
+    // MARK: - Exports CSV / JSON
+
+    func exportCSV() -> String {
+        let iso = ISO8601DateFormatter()
+        var lines = ["date,provider,source,model,project,input_tokens,output_tokens,cache_read,cache_write,cost_usd"]
+        let pricing = PricingBook.shared
+        for e in events.values.sorted(by: { $0.ts < $1.ts }) where SnapshotBuilder.isValidEvent(e) {
+            let cost = pricing.cost(of: e)
+            let proj = (e.project ?? "").replacingOccurrences(of: ",", with: " ")
+            let mod = e.model.replacingOccurrences(of: ",", with: " ")
+            lines.append(String(format: "%@,%@,%@,%@,%@,%d,%d,%d,%d,%.6f",
+                                iso.string(from: e.ts), e.provider.rawValue, e.source.rawValue,
+                                mod, proj, e.input, e.output, e.cacheRead, e.cacheWrite + e.cacheWrite1h, cost))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    func exportJSON() -> String { statusJSON() }
+
+    /// Réponse JSON read-only pour `GET http://127.0.0.1:47821/status`.
     func statusJSON() -> String {
         let iso = ISO8601DateFormatter()
         var obj: [String: Any] = [
             "app": "llm-helper",
             "updated": iso.string(from: lastUpdate),
         ]
+        if let rec = recommendedAccount() {
+            obj["recommended"] = [
+                "provider": rec.provider.rawValue,
+                "label": rec.label,
+                "freePercent": (rec.freePercent * 10).rounded() / 10,
+            ]
+        }
         var costs: [String: Any] = [:]
         for p in Period.allCases {
             let s = snapshot.summaries[p] ?? Summary()
@@ -137,12 +222,15 @@ final class UsageStore: ObservableObject {
                 byProv[prov.rawValue] = [
                     "cost": (ps.cost * 100).rounded() / 100,
                     "tokens": ps.totals.all,
+                    "cacheSavings": (ps.cacheSavings * 100).rounded() / 100,
                 ]
             }
             costs[p.rawValue] = [
                 "total": (s.total * 100).rounded() / 100,
                 "tokens": s.totalTokens,
+                "cacheSavings": (s.totalCacheSavings * 100).rounded() / 100,
                 "providers": byProv,
+                "projects": s.projects.prefix(10).map { ["name": $0.name, "cost": ($0.cost * 100).rounded() / 100, "tokens": $0.tokens] },
             ]
         }
         obj["costs"] = costs
@@ -165,36 +253,26 @@ final class UsageStore: ObservableObject {
         return str
     }
 
-    // MARK: - Calibration & détection d'usage distant (Claude, Gemini, OpenAI)
+    // MARK: - Calibration & détection d'usage distant
 
     private func trackedWindow(for provider: Provider, in l: ProviderLimits) -> (window: LimitWindow, duration: TimeInterval)? {
         switch provider {
         case .claude:
-            if let w = l.windows.first(where: { $0.label.hasPrefix("Session 5") }) {
-                return (w, 5 * 3600)
-            }
+            if let w = l.windows.first(where: { $0.label.hasPrefix("Session 5") }) { return (w, 5 * 3600) }
             return nil
         case .gemini:
-            if let w = l.windows.first(where: { $0.group == "Gemini" && $0.label.contains("5 h") }) {
-                return (w, 5 * 3600)
-            }
-            if let w = l.windows.first(where: { $0.group == "Gemini" && $0.label.lowercased().contains("semaine") }) {
-                return (w, 7 * 86400)
-            }
+            if let w = l.windows.first(where: { $0.group == "Gemini" && $0.label.contains("5 h") }) { return (w, 5 * 3600) }
+            if let w = l.windows.first(where: { $0.group == "Gemini" && $0.label.lowercased().contains("semaine") }) { return (w, 7 * 86400) }
             return nil
         case .openai:
-            if let w = l.windows.first(where: { $0.label.hasPrefix("Session") }) {
-                return (w, 5 * 3600)
-            }
+            if let w = l.windows.first(where: { $0.label.hasPrefix("Session") }) { return (w, 5 * 3600) }
             return nil
-        case .mistral:
+        case .mistral, .openrouter:
             return nil
         }
     }
 
     private func calibrateAndInfer(_ provider: Provider, _ l: ProviderLimits) {
-        // Ne pas inférer de faux coûts distants pour Antigravity Gemini tant qu'il n'y a pas d'activité
-        // web/API non suivie fiable (les changements de compte / resets génèrent des sauts de %).
         if provider == .gemini, l.source == "antigravity" { return }
         guard let target = trackedWindow(for: provider, in: l) else { return }
         let pricing = PricingBook.shared
@@ -212,14 +290,10 @@ final class UsageStore: ObservableObject {
             var exact = 0.0, web = 0.0
             for e in evs.values where e.provider == provider && e.ts > from && e.ts <= to && SnapshotBuilder.isValidEvent(e) {
                 switch e.source {
-                case .cli:
-                    exact += pricing.cost(of: e)
-                case .ide:
-                    if provider != .claude { exact += pricing.cost(of: e) }
-                case .web:
-                    web += pricing.cost(of: e)
-                case .remote:
-                    if e.inferredCost == nil { exact += pricing.cost(of: e) }
+                case .cli: exact += pricing.cost(of: e)
+                case .ide: if provider != .claude { exact += pricing.cost(of: e) }
+                case .web: web += pricing.cost(of: e)
+                case .remote: if e.inferredCost == nil { exact += pricing.cost(of: e) }
                 }
             }
             return (exact, web)
@@ -234,25 +308,18 @@ final class UsageStore: ObservableObject {
         saveCalibration()
 
         if let delta = inferred, events[delta.key] == nil, delta.cost >= 0.25 {
-            // Vérification anti-double comptage : si des évènements ccw2 (Claude Code Web) ont été synchronisés
-            // dans les 10 dernières minutes, on n'infère pas de coût par delta de quota.
             let recentlySynced = evs.values.contains {
                 $0.provider == provider && $0.source == .remote && $0.inferredCost == nil
                     && abs($0.ts.timeIntervalSince(delta.ts)) < 600
             }
             if recentlySynced { return }
-            let label = provider == .claude ? "Usage distant (quota)" : "Usage distant (quota)"
             let e = UsageEvent(
-                key: delta.key,
-                ts: delta.ts,
-                provider: provider,
-                source: .remote,
-                model: label,
-                input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0,
+                key: delta.key, ts: delta.ts, provider: provider, source: .remote,
+                model: "Usage distant (quota)", input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0,
                 inferredCost: delta.cost
             )
             events[e.key] = e
-            appendRemoteEvent(e)
+            appendJSONL(e, to: AppPaths.remoteEvents)
             scheduleRecompute()
         } else if factorChanged {
             scheduleRecompute()
@@ -286,8 +353,7 @@ final class UsageStore: ObservableObject {
         guard let kind = msg["kind"] as? String else { return }
         if let v = msg["extVersion"] as? String, !v.isEmpty { extensionVersion = v }
         switch kind {
-        case "ping", "active":
-            extensionLastSeen = Date()
+        case "ping", "active": extensionLastSeen = Date()
         case "usage":
             extensionLastSeen = Date()
             ingestWebUsage(msg)
@@ -309,8 +375,6 @@ final class UsageStore: ObservableObject {
         if model.isEmpty { model = provider.defaultWebModel }
         let src: Source = (m["source"] as? String) == "remote" ? .remote : .web
 
-        // Évite tout double comptage Claude Code Web : seuls les évènements ccw2 (dédupliqués par message.id)
-        // issus de la synchro background.js sont acceptés pour les sessions /code/.
         if src == .web && conv.contains("/code/") { return }
 
         let e: UsageEvent
@@ -320,7 +384,6 @@ final class UsageStore: ObservableObject {
             let cr = (tok["cacheRead"] as? NSNumber)?.intValue ?? 0
             let cw = (tok["cacheWrite"] as? NSNumber)?.intValue ?? 0
             let cw1h = (tok["cacheWrite1h"] as? NSNumber)?.intValue ?? 0
-            // Ignore les objets de résumé cumulatif de session
             if cr > 1_500_000 || out > 200_000 { return }
             e = UsageEvent(key: "w:" + id, ts: Date(timeIntervalSince1970: tsMs / 1000), provider: provider,
                            source: src, model: model, input: inp, output: out,
@@ -338,7 +401,7 @@ final class UsageStore: ObservableObject {
                            cacheRead: prev, cacheWrite: 0, cacheWrite1h: 0, conv: convKey, ctx: ctx)
         }
         events[e.key] = e
-        appendWebEvent(e)
+        appendJSONL(e, to: AppPaths.webEvents)
         scheduleRecompute()
     }
 
@@ -378,13 +441,8 @@ final class UsageStore: ObservableObject {
 
     // MARK: - Persistance
 
-    private func loadWebEvents() {
-        loadJSONL(AppPaths.webEvents, trackContext: true)
-    }
-
-    private func loadRemoteEvents() {
-        loadJSONL(AppPaths.remoteEvents, trackContext: false)
-    }
+    private func loadWebEvents() { loadJSONL(AppPaths.webEvents, trackContext: true) }
+    private func loadRemoteEvents() { loadJSONL(AppPaths.remoteEvents, trackContext: false) }
 
     private func loadJSONL(_ url: URL, trackContext: Bool) {
         guard let data = try? Data(contentsOf: url) else { return }
@@ -400,14 +458,6 @@ final class UsageStore: ObservableObject {
             events[e.key] = e
             if trackContext, let c = e.conv, let x = e.ctx { webContext[c] = x }
         }
-    }
-
-    private func appendWebEvent(_ e: UsageEvent) {
-        appendJSONL(e, to: AppPaths.webEvents)
-    }
-
-    private func appendRemoteEvent(_ e: UsageEvent) {
-        appendJSONL(e, to: AppPaths.remoteEvents)
     }
 
     private func appendJSONL(_ e: UsageEvent, to url: URL) {

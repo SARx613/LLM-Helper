@@ -95,9 +95,10 @@ final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable
             }
         }
         let credits: QuotaCreditInfo? = parts.isEmpty ? nil : QuotaCreditInfo(
-            label: hasG1 ? "Crédits AI" : "Crédits Antigravity",
+            label: hasG1 ? "Crédits AI" : "Crédits legacy Codeium",
             detail: parts.joined(separator: " · "),
-            isAvailable: true
+            isAvailable: true,
+            isLegacyHint: !hasG1
         )
         return AccountMeta(plan: plan, email: (email?.isEmpty == false ? email : nil), credits: credits)
     }

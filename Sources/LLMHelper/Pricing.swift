@@ -135,11 +135,68 @@ final class PricingBook: @unchecked Sendable {
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
               data.count > 10_000 else { return }
+
+        // Compare avec la table précédente pour détecter les nouveaux modèles & baisses de tarifs
+        let oldData = try? Data(contentsOf: AppPaths.litellm)
+        let diffs = Self.diffCatalogs(oldData: oldData, newData: data)
+
         try? data.write(to: AppPaths.litellm, options: .atomic)
         reloadFromDisk()
+
+        if !diffs.added.isEmpty || !diffs.drops.isEmpty {
+            await MainActor.run {
+                ModelNewsStore.shared.recordCatalogDiff(added: diffs.added, priceDrops: diffs.drops)
+            }
+        }
+    }
+
+    private static func isFlagshipBareModel(_ key: String) -> Bool {
+        let k = key.lowercased()
+        guard !k.contains("/"), !k.contains("bedrock"), !k.contains("vertex"), !k.contains("azure") else { return false }
+        let prefixes = ["claude-", "gpt-5", "gpt-6", "o3", "o4", "gemini-2.5", "gemini-3", "gemini-4", "mistral-", "codestral-", "magistral-"]
+        return prefixes.contains { k.hasPrefix($0) } && !k.contains("2024") && !k.contains("2025")
+    }
+
+    private static func diffCatalogs(oldData: Data?, newData: Data) -> (added: [(model: String, input: Double, output: Double)], drops: [(model: String, oldIn: Double, newIn: Double, oldOut: Double, newOut: Double)]) {
+        guard let oldData,
+              let oldRoot = (try? JSONSerialization.jsonObject(with: oldData)) as? [String: Any],
+              let newRoot = (try? JSONSerialization.jsonObject(with: newData)) as? [String: Any] else {
+            return ([], [])
+        }
+        var added: [(String, Double, Double)] = []
+        var drops: [(String, Double, Double, Double, Double)] = []
+        for (k, v) in newRoot where isFlagshipBareModel(k) {
+            guard let nd = v as? [String: Any],
+                  let ni = (nd["input_cost_per_token"] as? NSNumber)?.doubleValue, ni > 0,
+                  let no = (nd["output_cost_per_token"] as? NSNumber)?.doubleValue else { continue }
+            if let ov = oldRoot[k] as? [String: Any],
+               let oi = (ov["input_cost_per_token"] as? NSNumber)?.doubleValue,
+               let oo = (ov["output_cost_per_token"] as? NSNumber)?.doubleValue {
+                if ni < oi * 0.9 || no < oo * 0.9 {
+                    drops.append((k, oi, ni, oo, no))
+                }
+            } else {
+                added.append((k, ni, no))
+            }
+        }
+        return (added, drops)
     }
 
     // MARK: - Résolution
+
+    func cacheSavings(of e: UsageEvent) -> Double {
+        guard e.inferredCost == nil, e.cacheRead > 0 else { return 0 }
+        let r = rates(model: e.model, provider: e.provider)
+        return max(0, Double(e.cacheRead) * (r.input - r.cacheRead))
+    }
+
+    func simulateCost(totals: Totals, model: String, provider: Provider) -> Double {
+        let r = rates(model: model, provider: provider)
+        return Double(totals.input) * r.input
+            + Double(totals.output) * r.output
+            + Double(totals.cacheRead) * r.cacheRead
+            + Double(totals.cacheWrite) * r.cacheWrite
+    }
 
     func rates(model: String, provider: Provider) -> Rates {
         let memoKey = provider.rawValue + "|" + model
@@ -220,6 +277,7 @@ final class PricingBook: @unchecked Sendable {
         case .openai: return mk(1.25, 10)
         case .gemini: return mk(1.25, 10)
         case .mistral: return mk(2, 6)
+        case .openrouter: return mk(1.25, 10)
         }
     }
 }

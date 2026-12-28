@@ -83,7 +83,7 @@ struct Calibration: Codable {
         case .openai:
             if p.contains("pro") { return 0.8 }
             return 3.0   // ChatGPT Plus
-        case .mistral:
+        case .mistral, .openrouter:
             return 3.0
         }
     }
