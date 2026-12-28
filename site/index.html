@@ -462,7 +462,7 @@
       <div>
         <div class="badge">
           <span class="dot"></span>
-          <span>macOS 14+ · 100 % local · <strong id="ver-badge">v2.2.0</strong></span>
+          <span>macOS 14+ · 100 % local · <strong id="ver-badge">v2.2.1</strong></span>
         </div>
         <h1>Tes quotas IA,<br /><span class="grad">toujours sous les yeux.</span></h1>
         <p class="lead">
@@ -474,7 +474,7 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             Télécharger pour macOS
           </a>
-          <a id="dl-ext" class="btn btn-glass" href="https://github.com/SARx613/LLM-Helper/releases/latest/download/LLM-Helper-Extension.zip">
+          <a id="dl-ext" class="btn btn-glass" href="https://github.com/SARx613/LLM-Helper/releases/latest/download/LLM-Helper_Extension.zip">
             Extension Chrome (.zip)
           </a>
         </div>
@@ -633,7 +633,7 @@
         document.getElementById('ver-badge').textContent = rel.tag_name;
         const assets = rel.assets || [];
         const appZip = assets.find((a) => a.name === 'LLM-Helper.zip');
-        const extZip = assets.find((a) => a.name === 'LLM-Helper-Extension.zip');
+        const extZip = assets.find((a) => /extension/i.test(a.name));
         if (appZip) document.getElementById('dl-app').href = appZip.browser_download_url;
         if (extZip) document.getElementById('dl-ext').href = extZip.browser_download_url;
       })

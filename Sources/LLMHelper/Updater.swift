@@ -47,7 +47,12 @@ final class AppUpdater: ObservableObject {
                     return
                 }
                 let assets = (json["assets"] as? [[String: Any]]) ?? []
-                let zipAsset = assets.first { (($0["name"] as? String) ?? "").lowercased().hasSuffix(".zip") }
+                let zipAsset = assets.first {
+                    (($0["name"] as? String) ?? "").lowercased() == "llm-helper.zip"
+                } ?? assets.first {
+                    let n = (($0["name"] as? String) ?? "").lowercased()
+                    return n.hasSuffix(".zip") && !n.contains("extension") && !n.contains("firefox")
+                }
                 guard let urlStr = zipAsset?["browser_download_url"] as? String,
                       let assetURL = URL(string: urlStr) else { return }
 

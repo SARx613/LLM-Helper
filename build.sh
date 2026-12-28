@@ -42,9 +42,9 @@ echo "✓ $APP (v${VERSION})"
 
 for arg in "$@"; do
   if [[ "$arg" == "--zip" ]]; then
-    rm -f dist/LLM-Helper.zip dist/LLM-Helper-Extension.zip dist/LLM-Helper-Firefox.zip
+    rm -f dist/LLM-Helper.zip dist/LLM-Helper_Extension.zip dist/LLM-Helper-Extension.zip dist/LLM-Helper-Firefox.zip
     (cd dist && ditto -c -k --keepParent "LLM Helper.app" "LLM-Helper.zip")
-    ditto -c -k --keepParent "extension" "dist/LLM-Helper-Extension.zip"
+    ditto -c -k --keepParent "extension" "dist/LLM-Helper_Extension.zip"
     rm -rf dist/.firefox-stage && mkdir -p dist/.firefox-stage
     cp extension/background.js extension/inject.js extension/relay.js dist/.firefox-stage/
     cp -R extension/icons dist/.firefox-stage/icons
@@ -52,11 +52,12 @@ for arg in "$@"; do
     (cd dist/.firefox-stage && zip -rq ../LLM-Helper-Firefox.zip .)
     rm -rf dist/.firefox-stage
     echo "✓ dist/LLM-Helper.zip"
-    echo "✓ dist/LLM-Helper-Extension.zip"
+    echo "✓ dist/LLM-Helper_Extension.zip"
     echo "✓ dist/LLM-Helper-Firefox.zip"
   fi
   if [[ "$arg" == "--install" ]]; then
     pkill -x LLMHelper 2>/dev/null || true
+    sleep 1
     rm -rf "/Applications/LLM Helper.app"
     cp -R "$APP" "/Applications/LLM Helper.app"
     open "/Applications/LLM Helper.app"
