@@ -93,17 +93,49 @@ struct Totals {
     }
 }
 
+struct LimitBreakdownRow: Codable, Identifiable {
+    var key: String
+    var label: String
+    var percent: Double           // part du total consommé (0-100)
+    var percentOfLimit: Double?   // % du quota total (ex. 24 %)
+    var id: String { key }
+}
+
+struct QuotaCreditInfo: Codable {
+    var label: String             // ex. « Crédits extra », « Crédits Antigravity »
+    var detail: String            // ex. « 500 prompt · 100 flow » ou « $12.50 / $50 »
+    var isAvailable: Bool = true
+}
+
 struct LimitWindow: Codable, Identifiable {
     var label: String
     var usedPercent: Double
     var resetsAt: Date?
     var group: String? = nil     // ex. « Gemini », « Claude & GPT » (Antigravity)
 
-    var id: String { label }
+    var id: String { (group ?? "") + "|" + label }
 
     func effectivePercent(now: Date = Date()) -> Double {
         if let r = resetsAt, r < now { return 0 }   // fenêtre déjà réinitialisée
         return min(max(usedPercent, 0), 100)
+    }
+
+    /// Durée théorique de la fenêtre pour le calcul du rythme (pace).
+    var windowDuration: TimeInterval? {
+        let l = label.lowercased()
+        if l.contains("5 h") || l.contains("5h") { return 5 * 3600 }
+        if l.contains("semaine") || l.contains("week") || l.contains("7 j") || l.contains("7j") { return 7 * 86400 }
+        if l.contains("mois") || l.contains("month") { return 30 * 86400 }
+        return nil
+    }
+
+    /// Pourcentage théorique si l'usage était parfaitement linéaire (0-100), sinon nil.
+    func elapsedPercent(now: Date = Date()) -> Double? {
+        guard let r = resetsAt, r > now, let dur = windowDuration else { return nil }
+        let start = r.addingTimeInterval(-dur)
+        let elapsed = now.timeIntervalSince(start)
+        guard elapsed > 60 else { return nil }
+        return min(max((elapsed / dur) * 100, 0), 100)
     }
 }
 
@@ -112,6 +144,17 @@ struct ProviderLimits: Codable {
     var plan: String?
     var updated: Date
     var source: String
+    var accountLabel: String? = nil
+    var breakdown: [LimitBreakdownRow]? = nil
+    var credits: QuotaCreditInfo? = nil
+    var resetSummary: String? = nil
+}
+
+struct AccountLimitsSnapshot: Codable, Identifiable {
+    var id: String
+    var label: String
+    var limits: ProviderLimits
+    var isLocalAuto: Bool = false
 }
 
 enum Period: String, CaseIterable, Identifiable {
@@ -167,6 +210,13 @@ struct Summary {
     var totalTokens: Int { providers.values.reduce(0) { $0 + $1.totals.all } }
 }
 
+struct ChartBucket: Identifiable {
+    let id: String
+    let label: String       // affiché au survol : « 14 h », « 27 déc. », « déc. 2026 »
+    let cost: Double
+    let tokens: Int
+}
+
 struct DayCost: Identifiable {
     let day: Date
     let cost: Double
@@ -176,7 +226,11 @@ struct DayCost: Identifiable {
 
 struct Snapshot {
     var summaries: [Period: Summary] = [:]
+    var hourlyToday: [Provider: [ChartBucket]] = [:]
+    var hourlyYesterday: [Provider: [ChartBucket]] = [:]
     var daily: [Provider: [DayCost]] = [:]
+    var monthly: [Provider: [ChartBucket]] = [:]
+    var monthlyAllTotal: [Provider: (cost: Double, tokens: Int)] = [:]
     static let empty = Snapshot()
 }
 
@@ -196,6 +250,8 @@ enum AppPaths {
     static var remoteEvents: URL { support.appendingPathComponent("remote-events.jsonl") }
     static var scanCache: URL { support.appendingPathComponent("scan-cache.json") }
     static var limitsFile: URL { support.appendingPathComponent("limits.json") }
+    static var accountsLimitsFile: URL { support.appendingPathComponent("accounts-limits.json") }
+    static var claudeAccountsFile: URL { support.appendingPathComponent("claude-accounts.json") }
     static var calibrationFile: URL { support.appendingPathComponent("calibration.json") }
     static var litellm: URL { support.appendingPathComponent("litellm.json") }
     static var extensionDir: URL { support.appendingPathComponent("extension", isDirectory: true) }
@@ -234,6 +290,18 @@ enum Fmt {
         if d > 0 { return "\(d) j \(h) h" }
         if h > 0 { return "\(h) h \(String(format: "%02d", m))" }
         return "\(max(m, 1)) min"
+    }
+
+    static func resetClock(_ date: Date, now: Date = Date()) -> String {
+        let cal = Calendar.current
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        if cal.isDate(date, inSameDayAs: now) {
+            f.dateFormat = "HH:mm"
+        } else {
+            f.dateFormat = "EEE HH:mm"
+        }
+        return f.string(from: date)
     }
 
     static func clock(_ seconds: Int) -> String {

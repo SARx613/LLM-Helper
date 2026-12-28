@@ -66,7 +66,13 @@ function parseTimestampMs(val) {
 }
 
 function extractUsageFromEvent(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  // Exclut les résumés cumulatifs de fin de tour / session (qui comptent tous les tours précédents en une fois !)
+  if (ev.type === 'result' || ev.type === 'session.status_idle' || ev.modelUsage || ev.total_cost_usd !== undefined || ev.num_turns !== undefined) {
+    return null;
+  }
   const msg = ev && typeof ev.message === 'object' ? ev.message : ev;
+  if (msg && (msg.type === 'result' || msg.modelUsage || msg.total_cost_usd !== undefined)) return null;
   const u = (msg && msg.usage) || (ev && ev.usage);
   if (!u || typeof u !== 'object') return null;
   const input = Number(u.input_tokens || 0);
@@ -76,6 +82,8 @@ function extractUsageFromEvent(ev) {
   const cw1h = Number((u.cache_creation && u.cache_creation.ephemeral_1h_input_tokens) || 0);
   const cacheWrite = Math.max(cwTotal - cw1h, 0);
   if (input + output + cacheRead + cacheWrite + cw1h <= 0) return null;
+  // Garde-fou supplémentaire contre un éventuel agrégat déguisé
+  if (cacheRead > 1_500_000 || output > 200_000) return null;
   return {
     model: (msg && msg.model) || (ev && ev.model) || '',
     tokens: { input, output, cacheRead, cacheWrite, cacheWrite1h: cw1h },

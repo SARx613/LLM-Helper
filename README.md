@@ -13,7 +13,11 @@ Application macOS (barre de menus) qui suit en temps réel tes coûts équivalen
 - **Calibration automatique** : apprend ton ratio `%/\$` et calibre l'estimation web pour Claude, Gemini et OpenAI.
 - **Actualisation en 1 clic** + rafraîchissement automatique fréquent (3 s en local, ~30 s pour les quotas).
 - **Mises à jour automatiques** : dès qu'une nouvelle version est publiée sur GitHub Releases, un bandeau **Mettre à jour** apparaît dans l'application.
-- **Caffeine & capot fermé** : garde ton Mac éveillé pendant les longues sessions d'agents.
+- **Mode Capot fermé intégré** : garde ton Mac éveillé même capot fermé (ligne ultra-compacte `30m · 1h · 2h · ∞ · ⚙` ou clic droit sur l'icône de la barre de menus — plus d'icône tasse séparée).
+- **Multi-comptes & détails riches** : ajoute plusieurs comptes Claude (cookies) et garde l'historique de tes comptes Gemini / Antigravity, avec répartition hebdomadaire Claude (`Code / Chats / Cowork`), crédits disponibles et indicateur de rythme (pace).
+- **Graphiques adaptatifs** : `Aujourd'hui` (24 h), `Hier` (24 h), `7 jours`, `30 jours` et vue **Par mois** (12 derniers mois), avec survol `$` + tokens.
+- **API locale read-only** : `GET http://127.0.0.1:47821/status` pour intégrer tes coûts et quotas dans un script ou une statusline.
+- **Extensions Chrome / Brave & Firefox** : suivent les chats web (Claude, ChatGPT, Gemini, AI Studio, Mistral) sans double comptage.
 
 ## Installation (pour les utilisateurs)
 

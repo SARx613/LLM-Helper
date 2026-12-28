@@ -1,7 +1,8 @@
 import Foundation
 import Darwin
 
-/// Lit les quotas d'Antigravity via le serveur local du hub (127.0.0.1, HTTPS auto-signé).
+/// Lit les quotas d'Antigravity via le serveur local du hub (127.0.0.1).
+/// Supporte `httpPort` (Antigravity 2.42+) et `httpsPort` (anciennes versions).
 /// Le hub publie son port et son jeton dans ~/.gemini/antigravity/daemon/hub_<port>.json ;
 /// rien ne sort de la machine.
 final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable {
@@ -17,7 +18,11 @@ final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable
         }
     }
 
-    private struct Hub { let port: Int; let token: String }
+    private struct Hub {
+        let scheme: String
+        let port: Int
+        let token: String
+    }
 
     private func hubs() -> [Hub] {
         let dir = ("~/.gemini/antigravity/daemon" as NSString).expandingTildeInPath
@@ -28,15 +33,25 @@ final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable
             guard let data = FileManager.default.contents(atPath: path),
                   let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let pid = (o["pid"] as? NSNumber)?.int32Value, kill(pid, 0) == 0,
-                  let port = (o["httpsPort"] as? NSNumber)?.intValue, let tok = o["csrfToken"] as? String, !tok.isEmpty else { continue }
+                  let tok = o["csrfToken"] as? String, !tok.isEmpty else { continue }
+            let httpPort = (o["httpPort"] as? NSNumber)?.intValue ?? 0
+            let httpsPort = (o["httpsPort"] as? NSNumber)?.intValue ?? 0
+            let hub: Hub
+            if httpPort > 0 {
+                hub = Hub(scheme: "http", port: httpPort, token: tok)
+            } else if httpsPort > 0 {
+                hub = Hub(scheme: "https", port: httpsPort, token: tok)
+            } else {
+                continue
+            }
             let m = ((try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date) ?? .distantPast
-            out.append((Hub(port: port, token: tok), m))
+            out.append((hub, m))
         }
         return out.sorted { $0.1 > $1.1 }.map { $0.0 }
     }
 
     private func rpc(_ hub: Hub, _ method: String) async -> Data? {
-        guard let url = URL(string: "https://127.0.0.1:\(hub.port)/exa.language_server_pb.LanguageServerService/\(method)") else { return nil }
+        guard let url = URL(string: "\(hub.scheme)://127.0.0.1:\(hub.port)/exa.language_server_pb.LanguageServerService/\(method)") else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.httpMethod = "POST"
         req.httpBody = Data("{}".utf8)
@@ -47,21 +62,78 @@ final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable
         return data
     }
 
-    func fetchLimits() async -> ProviderLimits? {
-        for hub in hubs() {
-            let status = await rpc(hub, "GetUserStatus")
-            let plan = status.flatMap { d -> String? in
-                let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
-                return (((o?["userStatus"] as? [String: Any])?["planStatus"] as? [String: Any])?["planInfo"] as? [String: Any])?["planName"] as? String
-            }
-            // Source principale : le résumé que l'interface d'Antigravity affiche (semaine + 5 h par groupe).
-            if let d = await rpc(hub, "RetrieveUserQuotaSummary"), let l = Self.parseSummary(d, plan: plan) { return l }
-            if let d = status, let l = Self.parse(d) { return l }
-        }
-        return nil
+    struct AccountMeta {
+        var plan: String?
+        var email: String?
+        var credits: QuotaCreditInfo?
     }
 
-    static func parseSummary(_ data: Data, plan: String?) -> ProviderLimits? {
+    private static func extractMeta(from statusData: Data?) -> AccountMeta {
+        guard let statusData,
+              let o = (try? JSONSerialization.jsonObject(with: statusData)) as? [String: Any],
+              let us = o["userStatus"] as? [String: Any] else {
+            return AccountMeta()
+        }
+        let ps = us["planStatus"] as? [String: Any]
+        let planInfo = ps?["planInfo"] as? [String: Any]
+        let plan = (planInfo?["planName"] as? String) ?? ((us["userTier"] as? [String: Any])?["name"] as? String)
+        let email = (us["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var parts: [String] = []
+        if let pc = (ps?["availablePromptCredits"] as? NSNumber)?.intValue {
+            parts.append("\(pc) prompt")
+        }
+        if let fc = (ps?["availableFlowCredits"] as? NSNumber)?.intValue {
+            parts.append("\(fc) flow")
+        }
+        let g1Credits = ((us["userTier"] as? [String: Any])?["availableCredits"] as? [[String: Any]]) ?? []
+        var hasG1 = false
+        for c in g1Credits {
+            if let amt = (c["creditAmount"] as? NSNumber)?.intValue, amt > 0 {
+                parts.append("\(amt) AI")
+                hasG1 = true
+            }
+        }
+        let credits: QuotaCreditInfo? = parts.isEmpty ? nil : QuotaCreditInfo(
+            label: hasG1 ? "Crédits AI" : "Crédits Antigravity",
+            detail: parts.joined(separator: " · "),
+            isAvailable: true
+        )
+        return AccountMeta(plan: plan, email: (email?.isEmpty == false ? email : nil), credits: credits)
+    }
+
+    /// Récupère le compte Antigravity actif (et tout autre hub actif avec un email distinct).
+    func fetchAllAccounts() async -> [AccountLimitsSnapshot] {
+        var byAccount: [String: AccountLimitsSnapshot] = [:]
+        var primary: [AccountLimitsSnapshot] = []
+        for hub in hubs() {
+            let status = await rpc(hub, "GetUserStatus")
+            let meta = Self.extractMeta(from: status)
+            let label = meta.email ?? "Antigravity"
+            if byAccount[label] != nil { continue }
+
+            let limits: ProviderLimits?
+            if let d = await rpc(hub, "RetrieveUserQuotaSummary"), let l = Self.parseSummary(d, meta: meta) {
+                limits = l
+            } else if let d = status, let l = Self.parse(d, meta: meta) {
+                limits = l
+            } else {
+                limits = nil
+            }
+            if let limits {
+                let snap = AccountLimitsSnapshot(id: "agy:\(label.lowercased())", label: label, limits: limits, isLocalAuto: true)
+                byAccount[label] = snap
+                primary.append(snap)
+            }
+        }
+        return primary
+    }
+
+    func fetchLimits() async -> ProviderLimits? {
+        await fetchAllAccounts().first?.limits
+    }
+
+    static func parseSummary(_ data: Data, meta: AccountMeta) -> ProviderLimits? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let groups = (root["response"] as? [String: Any])?["groups"] as? [[String: Any]] else { return nil }
         var windows: [LimitWindow] = []
@@ -78,7 +150,7 @@ final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable
                 return !aWeekly && bWeekly
             }
             for b in sortedBuckets {
-                if (b["disabled"] as? Bool) == true { continue }   // ex. limite 5 h inactive quand la limite hebdo est atteinte
+                if (b["disabled"] as? Bool) == true { continue }
                 guard let rem = (b["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
                 let isWeekly = (b["window"] as? String) == "weekly"
                 let label: String
@@ -92,14 +164,22 @@ final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable
             }
         }
         guard !windows.isEmpty else { return nil }
-        return ProviderLimits(windows: windows, plan: plan, updated: Date(), source: "antigravity")
+        return ProviderLimits(
+            windows: windows,
+            plan: meta.plan,
+            updated: Date(),
+            source: "antigravity",
+            accountLabel: meta.email,
+            breakdown: nil,
+            credits: meta.credits,
+            resetSummary: nil
+        )
     }
 
-    static func parse(_ data: Data) -> ProviderLimits? {
+    static func parse(_ data: Data, meta: AccountMeta? = nil) -> ProviderLimits? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let us = root["userStatus"] as? [String: Any],
               let cfgs = (us["cascadeModelConfigData"] as? [String: Any])?["clientModelConfigs"] as? [[String: Any]] else { return nil }
-        // Les modèles qui partagent le même quota (fraction restante + date de reset) forment un groupe.
         var groups: [String: (labels: [String], remaining: Double, reset: Date?)] = [:]
         for c in cfgs {
             guard let q = c["quotaInfo"] as? [String: Any], let label = c["label"] as? String else { continue }
@@ -118,7 +198,16 @@ final class AntigravityReader: NSObject, URLSessionDelegate, @unchecked Sendable
             windows.append(LimitWindow(label: "\(family) · Antigravity", usedPercent: (1 - g.remaining) * 100, resetsAt: g.reset))
         }
         windows.sort { $0.usedPercent > $1.usedPercent }
-        let plan = ((us["planStatus"] as? [String: Any])?["planInfo"] as? [String: Any])?["planName"] as? String
-        return ProviderLimits(windows: windows, plan: plan, updated: Date(), source: "antigravity")
+        let m = meta ?? Self.extractMeta(from: data)
+        return ProviderLimits(
+            windows: windows,
+            plan: m.plan,
+            updated: Date(),
+            source: "antigravity",
+            accountLabel: m.email,
+            breakdown: nil,
+            credits: m.credits,
+            resetSummary: nil
+        )
     }
 }

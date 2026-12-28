@@ -10,6 +10,7 @@ final class LocalServer: @unchecked Sendable {
     private let lock = NSLock()
     private var _refreshNonce: Int = 0
     var onMessage: (@Sendable ([String: Any]) -> Void)?
+    var statusProvider: (@Sendable () async -> String)?
 
     func bumpRefreshNonce() {
         lock.lock()
@@ -97,6 +98,13 @@ final class LocalServer: @unchecked Sendable {
         }
         if r.method == "GET", r.path.hasPrefix("/ping") {
             send(c, status: "200 OK", body: "{\"app\":\"llm-helper\",\"refresh\":\(refreshNonce)}")
+            return
+        }
+        if r.method == "GET", r.path.hasPrefix("/status"), let sp = statusProvider {
+            Task {
+                let body = await sp()
+                self.send(c, status: "200 OK", body: body)
+            }
             return
         }
         send(c, status: "404 Not Found", body: "{}")

@@ -76,15 +76,14 @@ async function run(host, pathname, url, reqBody, responseText) {
   assert.strictEqual(r.provider, 'mistral'); assert.strictEqual(r.responseChars, 'Salut !'.length);
   console.log('mistral OK', r.promptChars, r.responseChars);
 
-  // Claude Code Web (/v1/sessions) avec tokens exacts dans le flux SSE
+  // Claude Code Web (/v1/sessions) : géré par background.js (ccw2), donc inject.js NE doit PAS émettre de doublon web
   const ccSSE = [
     'data: {"type":"message_delta","model":"claude-sonnet-5-5","usage":{"input_tokens":1200,"output_tokens":340,"cache_read_input_tokens":5000}}', '',
   ].join('\n');
   r = await run('claude.ai', '/code/sess_1', 'https://claude.ai/v1/sessions/sess_1/events',
     JSON.stringify({ type: 'user.message', content: [{ type: 'text', text: 'Fix bug' }] }), ccSSE);
-  assert.strictEqual(r.provider, 'claude'); assert.strictEqual(r.model, 'claude-sonnet-5-5');
-  assert.strictEqual(r.tokens.input, 1200); assert.strictEqual(r.tokens.output, 340); assert.strictEqual(r.tokens.cacheRead, 5000);
-  console.log('claude-code-web OK', r.tokens);
+  assert.strictEqual(r, undefined);
+  console.log('claude-code-web no-double-count OK');
 
   // Google AI Studio avec usageMetadata
   const aistudioResp = 'data: {"usageMetadata":{"promptTokenCount":450,"candidatesTokenCount":120,"cachedContentTokenCount":800},"text":"ok"}\n';

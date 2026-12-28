@@ -13,17 +13,17 @@
   if (!SITE) return;
 
   const matchers = {
-    claude: (u) => /\/chat_conversations\/[^/]+\/(completion|retry_completion)/.test(u)
-      || /\/v1\/sessions(\/[^/]+\/events)?(\?|$)/.test(u)
-      || /\/api\/organizations\/[^/]+\/(code|sessions|claude_code)\//.test(u),
+    // Claude Code Web (/v1/sessions, /code/sessions) est synchronisé de façon dédupliquée
+    // par background.js (ccw2). inject.js ne suit QUE les chats web classiques pour éviter tout doublon.
+    claude: (u) => /\/chat_conversations\/[^/]+\/(completion|retry_completion)/.test(u),
     openai: (u) => /\/backend-api\/(f\/)?conversation(\?|$)/.test(u)
       || /\/backend-api\/wham\/tasks(\/[^/]+)?(\?|$)/.test(u),
     gemini: (u) => u.includes('StreamGenerate') || u.includes('GenerateContent'),
     mistral: (u) => /\/api\/chat(\/|\?|$)/.test(u) || u.includes('message.newChat') || u.includes('/api/trpc/message'),
   };
 
-  const claudeCodeStreamMatcher = (u) =>
-    SITE === 'claude' && /\/(v1\/sessions|code\/sessions|claude_code\/sessions)\/[^/]+\/events\/stream/.test(u);
+  const claudeCodeActivityMatcher = (u) =>
+    SITE === 'claude' && /\/(v1\/sessions|code\/sessions|claude_code\/sessions)\/[^/]+\/events/.test(u);
 
   const post = (payload) => window.postMessage({ __llmHelper: true, payload }, '*');
   const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
@@ -112,6 +112,8 @@
   function extractTokenUsage(obj, acc) {
     if (!obj || typeof obj !== 'object') return;
     if (Array.isArray(obj)) { obj.forEach((x) => extractTokenUsage(x, acc)); return; }
+    // Ignore les objets de résumé cumulatif de session (évite de compter toute une session plusieurs fois)
+    if (obj.type === 'result' || obj.modelUsage || obj.total_cost_usd !== undefined || obj.num_turns !== undefined) return;
     if (typeof obj.model === 'string' && !acc.model) acc.model = obj.model;
     // Format Anthropic / Claude Code
     const u = obj.usage;
@@ -194,51 +196,16 @@
     post(payload);
   }
 
-  // Suit un flux SSE persistant de session Claude Code Web (GET .../events/stream)
-  async function trackSessionStream(resp) {
-    try {
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          let line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (line.startsWith('data:')) line = line.slice(5).trim();
-          if (!line || line[0] !== '{') continue;
-          try {
-            const obj = JSON.parse(line);
-            const acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, model: '' };
-            extractTokenUsage(obj, acc);
-            if (acc.input + acc.output + acc.cacheRead + acc.cacheWrite > 0) {
-              post({
-                kind: 'usage', provider: 'claude', model: acc.model,
-                conv: location.pathname, promptChars: 0, responseChars: 0,
-                tokens: { input: acc.input, output: acc.output, cacheRead: acc.cacheRead, cacheWrite: acc.cacheWrite },
-                ts: Date.now(), id: obj.id || obj.uuid || uuid(),
-              });
-            }
-          } catch (_) { /* ignore */ }
-        }
-      }
-    } catch (_) { /* flux fermé */ }
-  }
-
   const origFetch = window.fetch;
   window.fetch = async function (input, init) {
     let url = '';
     try { url = typeof input === 'string' ? input : (input && input.url) || String(input); } catch (_) {}
     const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
 
-    if (method === 'GET' && claudeCodeStreamMatcher(url)) {
+    if (claudeCodeActivityMatcher(url)) {
+      // Déclenche simplement le rafraîchissement des limites & la synchro ccw2 dédupliquée côté background.js
       notifyActive();
-      const resp = await origFetch.apply(this, arguments);
-      try { if (resp.ok && resp.body) trackSessionStream(resp.clone()); } catch (_) {}
-      return resp;
+      return origFetch.apply(this, arguments);
     }
 
     if (method !== 'POST' || !matchers[SITE](url)) return origFetch.apply(this, arguments);
@@ -251,4 +218,41 @@
     try { if (resp.ok && resp.body) track(resp.clone(), bodyText, startedAt); } catch (_) {}
     return resp;
   };
+
+  // Hook XMLHttpRequest pour Gemini web (gemini.google.com utilise encore XHR sur certaines requêtes StreamGenerate).
+  if (SITE === 'gemini' && typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__llmHelperMethod = String(method || 'GET').toUpperCase();
+      this.__llmHelperUrl = String(url || '');
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+      if (this.__llmHelperMethod === 'POST' && matchers.gemini(this.__llmHelperUrl || '')) {
+        notifyActive();
+        const startedAt = Date.now();
+        let bodyText = '';
+        try {
+          if (typeof body === 'string') bodyText = body;
+          else if (body instanceof URLSearchParams) bodyText = body.toString();
+        } catch (_) {}
+        this.addEventListener('loadend', () => {
+          try {
+            if (this.status >= 200 && this.status < 300 && typeof this.responseText === 'string' && this.responseText.length > 0) {
+              const { model, promptChars } = analyzeRequest(bodyText);
+              const { responseChars, tokens } = analyzeResponse(this.responseText);
+              const payload = {
+                kind: 'usage', provider: SITE, model: model || (tokens && tokens.model) || '',
+                conv: location.pathname, promptChars, responseChars, ts: startedAt, id: uuid(),
+              };
+              if (tokens) payload.tokens = { input: tokens.input, output: tokens.output, cacheRead: tokens.cacheRead, cacheWrite: tokens.cacheWrite };
+              post(payload);
+            }
+          } catch (_) { /* ignore */ }
+        });
+      }
+      return origSend.apply(this, arguments);
+    };
+  }
 })();

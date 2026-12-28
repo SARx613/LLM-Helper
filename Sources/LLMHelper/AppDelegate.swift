@@ -3,7 +3,7 @@ import SwiftUI
 import Combine
 import ServiceManagement
 
-/// Sérialise les passes de scan (tout en parallélisant les 4 scanners au sein d'une passe)
+/// Sérialise les passes de scan (tout en parallélisant les scanners au sein d'une passe)
 /// pour éviter tout accès concurrent aux offsets de fichiers lors d'une actualisation manuelle.
 private actor ScanCoordinator {
     private let claude = ClaudeScanner()
@@ -15,16 +15,24 @@ private actor ScanCoordinator {
     private let claudeOAuth = ClaudeOAuthReader()
     private let claudeCookie = ClaudeCookieReader()
 
-    func testClaudeCookie() async throws -> ProviderLimits {
-        await claudeCookie.invalidateCache()
-        return try await claudeCookie.fetchLimitsThrowing()
+    struct Result {
+        var codex: ProviderLimits?
+        var geminiAccounts: [AccountLimitsSnapshot] = []
+        var claudeOAuth: ProviderLimits?
+        var claudeCookieAccounts: [AccountLimitsSnapshot] = []
+        var claudeDesktopFallback: ProviderLimits?
     }
 
-    func invalidateClaudeCookie() async {
-        await claudeCookie.invalidateCache()
+    func testClaudeAccount(id: String, label: String, cookie: String) async throws -> ProviderLimits {
+        await claudeCookie.invalidateCache(accountId: id)
+        return try await claudeCookie.fetchAccount(id: id, label: label, cookie: cookie)
     }
 
-    func run(fetchLimits: Bool, forceRefresh: Bool = false, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> (codex: ProviderLimits?, gemini: ProviderLimits?, claude: ProviderLimits?) {
+    func invalidateClaudeCookie(accountId: String? = nil) async {
+        await claudeCookie.invalidateCache(accountId: accountId)
+    }
+
+    func run(fetchLimits: Bool, forceRefresh: Bool = false, existingClaudeLimits: ProviderLimits?, emit: @escaping @Sendable ([UsageEvent]) -> Void) async -> Result {
         nonisolated(unsafe) let c = claude
         nonisolated(unsafe) let x = codex
         nonisolated(unsafe) let g = gemini
@@ -34,9 +42,14 @@ private actor ScanCoordinator {
         let oauthReader = claudeOAuth
         let cookieReader = claudeCookie
 
-        var geminiLimits: ProviderLimits?
-        var liveClaudeLimits: ProviderLimits?
-        await withTaskGroup(of: (Provider, ProviderLimits)?.self) { group in
+        var out = Result()
+        enum TaskResult {
+            case gemini([AccountLimitsSnapshot])
+            case claudeOAuth(ProviderLimits)
+            case claudeCookies([AccountLimitsSnapshot])
+        }
+
+        await withTaskGroup(of: TaskResult?.self) { group in
             group.addTask { c.scan(emit: emit); return nil }
             group.addTask { x.scan(emit: emit); return nil }
             group.addTask { g.scan(emit: emit); return nil }
@@ -44,30 +57,35 @@ private actor ScanCoordinator {
             group.addTask { e.scan(emit: emit); return nil }
             if fetchLimits {
                 group.addTask {
-                    if let r = await reader.fetchLimits() { return (.gemini, r) }
+                    let accs = await reader.fetchAllAccounts()
+                    return accs.isEmpty ? nil : .gemini(accs)
+                }
+                group.addTask {
+                    if let l = await oauthReader.fetchLimits(force: forceRefresh) {
+                        return .claudeOAuth(l)
+                    }
                     return nil
                 }
                 group.addTask {
-                    if let r = await oauthReader.fetchLimits(force: forceRefresh) { return (.claude, r) }
-                    if let r = await cookieReader.fetchLimits() { return (.claude, r) }
-                    return nil
+                    let accs = await cookieReader.fetchAllAccounts()
+                    return accs.isEmpty ? nil : .claudeCookies(accs)
                 }
             }
             for await res in group {
-                if let (p, r) = res {
-                    if p == .gemini { geminiLimits = r }
-                    if p == .claude { liveClaudeLimits = r }
+                switch res {
+                case .gemini(let accs): out.geminiAccounts = accs
+                case .claudeOAuth(let l): out.claudeOAuth = l
+                case .claudeCookies(let accs): out.claudeCookieAccounts = accs
+                case nil: break
                 }
             }
         }
         ScanCache.shared.flushIfNeeded()
-        let finalClaude: ProviderLimits?
-        if let lc = liveClaudeLimits {
-            finalClaude = lc
-        } else {
-            finalClaude = fetchLimits ? claude.readDesktopLimitsFallback(existing: existingClaudeLimits) : nil
+        out.codex = codex.latestLimits
+        if out.claudeOAuth == nil && out.claudeCookieAccounts.isEmpty && fetchLimits {
+            out.claudeDesktopFallback = claude.readDesktopLimitsFallback(existing: existingClaudeLimits)
         }
-        return (codex.latestLimits, geminiLimits, finalClaude)
+        return out
     }
 }
 
@@ -80,10 +98,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let server = LocalServer()
 
     private var statusItem: NSStatusItem!
-    private var cupItem: NSStatusItem!
-    private var cupLevel: CGFloat = 0
-    private var cupTarget: CGFloat = 0
-    private var cupTimer: Timer?
     private let popover = NSPopover()
     private var clickOutsideMonitor: Any?
     private var escapeMonitor: Any?
@@ -95,7 +109,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var lastDayStart = Calendar.current.startOfDay(for: Date())
     private var showOnLaunch = false
 
-    // Coordinateur de scan (garde les offsets incrémentaux et empêche les accès concurrents)
     private let scanner = ScanCoordinator()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -103,7 +116,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         setupMainMenu()
         setupActions()
         installExtensionFiles()
-        setupCupItem()      // créée en premier = placée à droite
         setupStatusItem()
         setupPopover()
         startServer()
@@ -127,8 +139,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .sink { [weak self] _ in self?.updateLabel() }
             .store(in: &cancellables)
         awake.objectWillChange
-            .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
-            .sink { [weak self] _ in self?.updateCup() }
+            .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.updateLabel() }
             .store(in: &cancellables)
         labelTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -139,13 +151,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.store.forceRecompute()
                 }
                 self.updateLabel()
-                self.updateCup()
             }
         }
         updateLabel()
-        updateCup()
 
-        if let t = ProcessInfo.processInfo.environment["LLMH_TEST_CAFFEINE"], let secs = Double(t) { awake.start(.caffeine, duration: secs) }
         if showOnLaunch {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.showPopover() }
         }
@@ -195,12 +204,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.store.forceRecompute()
         }
         actions.installExtension = { [weak self] in self?.openExtensionInstall() }
-        actions.saveClaudeCookie = { [weak self] raw in
+        actions.saveClaudeAccount = { [weak self] label, raw in
             guard let self else { return .failure(ClaudeCookieError.invalidResponse) }
-            ClaudeCookieStore.save(raw)
-            self.store.hasClaudeCookie = ClaudeCookieStore.isConfigured
+            guard let acc = ClaudeCookieStore.upsertAccount(label: label, rawCookie: raw) else {
+                return .failure(ClaudeCookieError.missingCookie)
+            }
+            self.store.reloadClaudeAccounts()
             do {
-                let limits = try await self.scanner.testClaudeCookie()
+                let limits = try await self.scanner.testClaudeAccount(id: acc.id, label: acc.label, cookie: acc.cookie)
+                self.store.upsertAccountLimits(.claude, AccountLimitsSnapshot(id: acc.id, label: acc.label, limits: limits, isLocalAuto: false))
                 self.store.setLimits(.claude, limits)
                 self.updateLabel()
                 return .success(limits)
@@ -208,11 +220,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 return .failure(error)
             }
         }
-        actions.clearClaudeCookie = { [weak self] in
+        actions.removeClaudeAccount = { [weak self] id in
             guard let self else { return }
-            ClaudeCookieStore.clear()
-            self.store.hasClaudeCookie = false
-            Task { await self.scanner.invalidateClaudeCookie() }
+            ClaudeCookieStore.removeAccount(id: id)
+            self.store.removeAccountLimits(provider: .claude, id: id)
+            self.store.reloadClaudeAccounts()
+            Task { await self.scanner.invalidateClaudeCookie(accountId: id) }
+        }
+        actions.removeAccountSnapshot = { [weak self] provider, id in
+            self?.store.removeAccountLimits(provider: provider, id: id)
         }
     }
 
@@ -224,61 +240,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             b.sendAction(on: [.leftMouseUp, .rightMouseUp])
             b.image = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "LLM Helper")
         }
-    }
-
-    private func setupCupItem() {
-        cupItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        guard let b = cupItem.button else { return }
-        b.target = self
-        b.action = #selector(cupClicked(_:))
-        b.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        b.image = CupIcon.image(level: 0, steam: 0)
-        b.imagePosition = .imageLeft
-        b.toolTip = "Caffeine : clic = rester éveillé · clic droit = durée / capot fermé"
-    }
-
-    @objc private func cupClicked(_ sender: NSStatusBarButton) {
-        let event = NSApp.currentEvent
-        if event?.type == .rightMouseUp || (event?.modifierFlags.contains(.control) ?? false) {
-            showContextMenu(on: cupItem)
-        } else if awake.isActive {
-            awake.stop()
-        } else {
-            awake.start(.caffeine, duration: nil)
-        }
-    }
-
-    /// Anime le remplissage de la tasse vers l'état voulu (≈ 0,5 s).
-    private func updateCup() {
-        guard let b = cupItem?.button else { return }
-        let active = awake.isActive
-        cupTarget = active ? 1 : 0
-        if awake.mode == .lid {
-            cupTimer?.invalidate(); cupLevel = cupTarget
-            let img = NSImage(systemSymbolName: "laptopcomputer", accessibilityDescription: "Capot fermé")
-            img?.isTemplate = true
-            b.image = img
-        } else if cupLevel != cupTarget, cupTimer == nil {
-            cupTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] t in
-                Task { @MainActor in
-                    guard let self, let btn = self.cupItem.button else { t.invalidate(); return }
-                    let step: CGFloat = 0.06
-                    if self.cupLevel < self.cupTarget { self.cupLevel = min(self.cupLevel + step, self.cupTarget) }
-                    else { self.cupLevel = max(self.cupLevel - step, self.cupTarget) }
-                    btn.image = CupIcon.image(level: self.cupLevel, steam: max(0, (self.cupLevel - 0.6) / 0.4))
-                    if self.cupLevel == self.cupTarget { t.invalidate(); self.cupTimer = nil }
-                }
-            }
-        } else if cupTimer == nil {
-            b.image = CupIcon.image(level: cupLevel, steam: cupLevel >= 1 ? 1 : 0)
-        }
-        var title = ""
-        if let end = awake.endDate {
-            let s = Int(end.timeIntervalSinceNow)
-            title = s >= 3600 ? "\(s / 3600)h\(String(format: "%02d", (s % 3600) / 60))" : "\(max(s / 60, 1))m"
-        }
-        b.attributedTitle = NSAttributedString(string: title.isEmpty ? "" : " " + title,
-                                               attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .heavy)])
     }
 
     private func setupPopover() {
@@ -298,7 +259,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func installPopoverMonitors() {
         guard ProcessInfo.processInfo.environment["LLMH_STICKY"] == nil else { return }
         removePopoverMonitors()
-        // Ferme le popover dès qu'on clique n'importe où hors de la fenêtre (bureau, autre app…)
         clickOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
                 if self?.popover.isShown == true { self?.popover.performClose(nil) }
@@ -327,6 +287,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             nonisolated(unsafe) let m = msg
             Task { @MainActor in self?.store.handleWeb(m) }
         }
+        server.statusProvider = { [weak self] in
+            guard let self else { return "{}" }
+            return await MainActor.run { self.store.statusJSON() }
+        }
         server.start()
     }
 
@@ -341,8 +305,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let res = await scanner.run(fetchLimits: fetchLimits, forceRefresh: forceRefresh, existingClaudeLimits: existingClaude, emit: emit)
         await MainActor.run {
             if let l = res.codex { store.setLimits(.openai, l) }
-            if let l = res.gemini { store.setLimits(.gemini, l) }
-            if let l = res.claude { store.setLimits(.claude, l) }
+            for acc in res.geminiAccounts {
+                store.upsertAccountLimits(.gemini, acc)
+            }
+            if let primary = res.geminiAccounts.first {
+                store.setLimits(.gemini, primary.limits)
+            }
+            if let oauth = res.claudeOAuth {
+                store.upsertAccountLimits(.claude, AccountLimitsSnapshot(id: "oauth:claude-code", label: "Claude Code", limits: oauth, isLocalAuto: true))
+                store.setLimits(.claude, oauth)
+            }
+            for acc in res.claudeCookieAccounts {
+                store.upsertAccountLimits(.claude, acc)
+            }
+            if res.claudeOAuth == nil, let firstCookie = res.claudeCookieAccounts.first {
+                store.setLimits(.claude, firstCookie.limits)
+            } else if res.claudeOAuth == nil && res.claudeCookieAccounts.isEmpty, let fb = res.claudeDesktopFallback {
+                store.setLimits(.claude, fb)
+            }
         }
     }
 
@@ -353,7 +333,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             var tick = 0
             while !Task.isCancelled {
                 guard let self else { break }
-                // Limites Antigravity + Claude Desktop toutes les ~30 s (10 ticks de 3 s)
                 let doLimits = (tick % 10 == 0)
                 await self.runScanPass(fetchLimits: doLimits)
                 if first {
@@ -366,7 +345,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    /// Actualisation manuelle complète : scan immédiat local + Antigravity + signal vers l'extension navigateur.
     private func triggerFullRefresh() {
         guard !store.isRefreshing else { return }
         store.isRefreshing = true
@@ -379,7 +357,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             await MainActor.run {
                 self.store.forceRecompute()
                 self.updateLabel()
-                // Petite pause pour que l'animation du bouton soit bien visible
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                     self.store.isRefreshing = false
                 }
@@ -410,7 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    // MARK: - Barre de menus
+    // MARK: - Barre de menus (icône unique, clic droit = Capot fermé)
 
     @objc private func statusClicked(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else { return }
@@ -431,47 +408,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         installPopoverMonitors()
     }
 
-    private final class StartBox: NSObject {
-        let mode: AwakeMode
-        let duration: TimeInterval?
-        init(_ m: AwakeMode, _ d: TimeInterval?) { mode = m; duration = d }
-    }
-
-    private func showContextMenu(on item: NSStatusItem? = nil) {
-        let target: NSStatusItem = item ?? statusItem
+    private func showContextMenu() {
         let menu = NSMenu()
         if awake.isActive {
-            let item = NSMenuItem(title: "Arrêter l'éveil (\(awake.mode?.title ?? ""))", action: #selector(menuStop), keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
-            menu.addItem(.separator())
-        }
-        for mode in [AwakeMode.caffeine, .lid] {
-            let header = NSMenuItem(title: mode.title, action: nil, keyEquivalent: "")
-            header.isEnabled = false
-            menu.addItem(header)
-            for (title, d) in [("15 min", 900.0), ("30 min", 1800.0), ("1 heure", 3600.0), ("2 heures", 7200.0), ("4 heures", 14400.0), ("Illimité", nil)] as [(String, TimeInterval?)] {
-                let item = NSMenuItem(title: "   " + title, action: #selector(menuStart(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = StartBox(mode, d)
-                menu.addItem(item)
+            let rem = awake.endDate.map { " (\(Fmt.clock(Int($0.timeIntervalSinceNow))))" } ?? " (∞)"
+            let stopItem = NSMenuItem(title: "Arrêter Capot fermé\(rem)", action: #selector(menuStop), keyEquivalent: "")
+            stopItem.target = self
+            menu.addItem(stopItem)
+            if awake.endDate != nil {
+                let ext = NSMenuItem(title: "Prolonger de 30 min", action: #selector(menuExtend30), keyEquivalent: "")
+                ext.target = self
+                menu.addItem(ext)
             }
             menu.addItem(.separator())
         }
+        let header = NSMenuItem(title: "Capot fermé", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        if !awake.lidHelperReady {
+            let cfg = NSMenuItem(title: "   Configurer (mot de passe macOS)…", action: #selector(menuConfigureLid), keyEquivalent: "")
+            cfg.target = self
+            menu.addItem(cfg)
+        } else {
+            for (title, d) in [("30 min", 1800.0), ("1 heure", 3600.0), ("2 heures", 7200.0), ("Illimité", nil)] as [(String, TimeInterval?)] {
+                let item = NSMenuItem(title: "   " + title, action: #selector(menuStart(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = d.map { NSNumber(value: $0) }
+                menu.addItem(item)
+            }
+            let custom = NSMenuItem(title: "   Durée personnalisée…", action: #selector(menuCustomDuration), keyEquivalent: "")
+            custom.target = self
+            menu.addItem(custom)
+        }
+        menu.addItem(.separator())
+        let refreshItem = NSMenuItem(title: "Actualiser", action: #selector(menuRefresh), keyEquivalent: "r")
+        refreshItem.target = self
+        menu.addItem(refreshItem)
         let quit = NSMenuItem(title: "Quitter", action: #selector(menuQuit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
-        target.menu = menu
-        target.button?.performClick(nil)
-        target.menu = nil
+
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
     }
 
     @objc private func menuStart(_ sender: NSMenuItem) {
-        guard let box = sender.representedObject as? StartBox else { return }
-        awake.start(box.mode, duration: box.duration)
+        let dur = (sender.representedObject as? NSNumber)?.doubleValue
+        awake.start(duration: dur)
     }
+
+    @objc private func menuExtend30() { awake.extend(by: 1800) }
     @objc private func menuStop() { awake.stop() }
+    @objc private func menuConfigureLid() { awake.installLidHelper() }
+    @objc private func menuRefresh() { triggerFullRefresh() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
+
+    @objc private func menuCustomDuration() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Capot fermé — durée personnalisée"
+        alert.informativeText = "Indique le nombre de minutes :"
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        let lastMin = UserDefaults.standard.integer(forKey: "awake.customMinutes")
+        input.stringValue = "\(lastMin > 0 ? lastMin : 90)"
+        alert.accessoryView = input
+        alert.addButton(withTitle: "Démarrer")
+        alert.addButton(withTitle: "Annuler")
+        if alert.runModal() == .alertFirstButtonReturn {
+            let mins = max(Int(input.stringValue.trimmingCharacters(in: .whitespaces)) ?? 90, 1)
+            UserDefaults.standard.set(mins, forKey: "awake.customMinutes")
+            awake.start(duration: TimeInterval(mins * 60))
+        }
+    }
 
     private func updateLabel() {
         guard let button = statusItem.button else { return }
@@ -486,9 +495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if l.contains("mois") { return "30j" }
             return String(label.prefix(3))
         }
-        func groupTag(_ g: String) -> String { g.hasPrefix("Claude") ? "Claude" : g.hasPrefix("Gemini") ? "Gemini" : String(g.prefix(5)) }
         func tipLine(_ w: LimitWindow) -> String {
-            let reset = w.resetsAt.map { " · reset dans \(Fmt.countdown(to: $0))" } ?? ""
+            let reset = w.resetsAt.map { " · reset dans \(Fmt.countdown(to: $0)) (\(Fmt.resetClock($0)))" } ?? ""
             return "  \(w.label) : \(Int(w.effectivePercent().rounded())) % utilisé\(reset)"
         }
         for p in Provider.allCases {
@@ -501,7 +509,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     sourceWindows = l.windows
                 }
                 var rows: [(pct: Double, tag: String)] = sourceWindows.map { ($0.effectivePercent(), tag($0.label)) }
-                // Même ordre que Claude : 5h en haut, 7j en bas
                 rows.sort { a, b in
                     let rank: (String) -> Int = { $0 == "5h" ? 0 : ($0 == "7j" ? 1 : 2) }
                     return rank(a.tag) < rank(b.tag)
@@ -518,9 +525,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 tips.append("\(p.name) : \(Fmt.cost(t?.cost ?? 0)) aujourd'hui")
             }
         }
-        tips.append("Total aujourd'hui : \(Fmt.cost(today.total))")
-        let label = MenuBarLabel(badges: badges, cost: badges.isEmpty ? Fmt.barCost(today.total) : nil)
-        let sig = badges.map { $0.id + $0.lines.joined() + $0.tags.joined() }.joined() + (badges.isEmpty ? Fmt.barCost(today.total) : "")
+        if awake.isActive {
+            let t = awake.endDate.map { Fmt.clock(Int($0.timeIntervalSinceNow)) } ?? "∞"
+            tips.append("Capot fermé actif : \(t)")
+        }
+        tips.append("Total aujourd'hui : \(Fmt.cost(today.total))\nClic droit : Capot fermé")
+        let label = MenuBarLabel(badges: badges, cost: badges.isEmpty ? Fmt.barCost(today.total) : nil, lidActive: awake.isActive)
+        let sig = badges.map { $0.id + $0.lines.joined() + $0.tags.joined() }.joined()
+            + (badges.isEmpty ? Fmt.barCost(today.total) : "")
+            + (awake.isActive ? "LID1" : "LID0")
         guard sig != lastLabelSignature else { return }
         lastLabelSignature = sig
 

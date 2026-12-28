@@ -369,17 +369,47 @@ final class ExtraToolsScanner {
 // MARK: - Agrégation
 
 enum SnapshotBuilder {
+    private static let monthFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.dateFormat = "MMM yyyy"
+        return f
+    }()
+
+    /// Filtre défensif : exclut les anciens doublons / résumés cumulatifs de session Claude Code Web
+    /// qui pouvaient gonfler artificiellement les coûts.
+    static func isValidEvent(_ e: UsageEvent) -> Bool {
+        if e.source == .web, let c = e.conv, c.contains("/code/") { return false }
+        if e.key.hasPrefix("w:"), e.inferredCost == nil {
+            if e.cacheRead > 1_500_000 || e.output > 200_000 { return false }
+        }
+        return true
+    }
+
     static func build(events: [UsageEvent], webFactor: [Provider: Double] = [:], now: Date = Date()) -> Snapshot {
         let pricing = PricingBook.shared
         let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: now)
+        let yesterdayStart = cal.date(byAdding: .day, value: -1, to: todayStart)!
+        let dailyStart = cal.date(byAdding: .day, value: -29, to: todayStart)!
+        let thisMonthStart = cal.date(from: cal.dateComponents([.year, .month], from: now))!
+        let monthlyStart = cal.date(byAdding: .month, value: -11, to: thisMonthStart)!
+
         let ranges = Period.allCases.map { ($0, $0.range(now: now)) }
         var snap = Snapshot()
         var perModel: [Period: [String: ModelStat]] = [:]
+
+        var hourlyTodayCost: [Provider: [Int: Double]] = [:]
+        var hourlyTodayTok: [Provider: [Int: Int]] = [:]
+        var hourlyYestCost: [Provider: [Int: Double]] = [:]
+        var hourlyYestTok: [Provider: [Int: Int]] = [:]
         var dailyCost: [Provider: [Date: Double]] = [:]
         var dailyTokens: [Provider: [Date: Int]] = [:]
-        let dailyStart = cal.date(byAdding: .day, value: -29, to: cal.startOfDay(for: now))!
+        var monthlyCost: [Provider: [Date: Double]] = [:]
+        var monthlyTokens: [Provider: [Date: Int]] = [:]
+        var monthlyTotals: [Provider: (cost: Double, tokens: Int)] = [:]
 
-        for e in events {
+        for e in events where isValidEvent(e) {
             let cost = pricing.cost(of: e) * (e.source == .web ? (webFactor[e.provider] ?? 1) : 1)
             for (period, (start, end)) in ranges where e.ts >= start && e.ts < end {
                 var s = snap.summaries[period, default: Summary()]
@@ -401,10 +431,29 @@ enum SnapshotBuilder {
                 ms.cost += cost
                 perModel[period, default: [:]][mk] = ms
             }
+
+            if e.ts >= todayStart && e.ts < cal.date(byAdding: .day, value: 1, to: todayStart)! {
+                let h = cal.component(.hour, from: e.ts)
+                hourlyTodayCost[e.provider, default: [:]][h, default: 0] += cost
+                hourlyTodayTok[e.provider, default: [:]][h, default: 0] += e.totalTokens
+            } else if e.ts >= yesterdayStart && e.ts < todayStart {
+                let h = cal.component(.hour, from: e.ts)
+                hourlyYestCost[e.provider, default: [:]][h, default: 0] += cost
+                hourlyYestTok[e.provider, default: [:]][h, default: 0] += e.totalTokens
+            }
             if e.ts >= dailyStart {
                 let d = cal.startOfDay(for: e.ts)
                 dailyCost[e.provider, default: [:]][d, default: 0] += cost
                 dailyTokens[e.provider, default: [:]][d, default: 0] += e.totalTokens
+            }
+            if e.ts >= monthlyStart {
+                let m = cal.date(from: cal.dateComponents([.year, .month], from: e.ts))!
+                monthlyCost[e.provider, default: [:]][m, default: 0] += cost
+                monthlyTokens[e.provider, default: [:]][m, default: 0] += e.totalTokens
+                var mt = monthlyTotals[e.provider] ?? (0, 0)
+                mt.cost += cost
+                mt.tokens += e.totalTokens
+                monthlyTotals[e.provider] = mt
             }
         }
 
@@ -417,13 +466,25 @@ enum SnapshotBuilder {
             }
         }
         for p in Provider.allCases {
+            snap.hourlyToday[p] = (0..<24).map { h in
+                ChartBucket(id: "t\(h)", label: "\(h) h", cost: hourlyTodayCost[p]?[h] ?? 0, tokens: hourlyTodayTok[p]?[h] ?? 0)
+            }
+            snap.hourlyYesterday[p] = (0..<24).map { h in
+                ChartBucket(id: "y\(h)", label: "Hier \(h) h", cost: hourlyYestCost[p]?[h] ?? 0, tokens: hourlyYestTok[p]?[h] ?? 0)
+            }
             var arr: [DayCost] = []
             for i in 0..<30 {
                 let d = cal.date(byAdding: .day, value: i, to: dailyStart)!
                 arr.append(DayCost(day: d, cost: dailyCost[p]?[d] ?? 0, tokens: dailyTokens[p]?[d] ?? 0))
             }
             snap.daily[p] = arr
+
+            snap.monthly[p] = (0..<12).map { i in
+                let m = cal.date(byAdding: .month, value: i, to: monthlyStart)!
+                return ChartBucket(id: "m\(i)", label: monthFmt.string(from: m), cost: monthlyCost[p]?[m] ?? 0, tokens: monthlyTokens[p]?[m] ?? 0)
+            }
         }
+        snap.monthlyAllTotal = monthlyTotals
         for period in Period.allCases where snap.summaries[period] == nil { snap.summaries[period] = Summary() }
         return snap
     }

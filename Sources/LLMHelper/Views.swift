@@ -6,8 +6,9 @@ import Charts
 @MainActor
 final class AppActions: ObservableObject {
     var installExtension: () -> Void = {}
-    var saveClaudeCookie: (String) async -> Result<ProviderLimits, Error> = { _ in .failure(ClaudeCookieError.invalidResponse) }
-    var clearClaudeCookie: () -> Void = {}
+    var saveClaudeAccount: (String, String) async -> Result<ProviderLimits, Error> = { _, _ in .failure(ClaudeCookieError.invalidResponse) }
+    var removeClaudeAccount: (String) -> Void = { _ in }
+    var removeAccountSnapshot: (Provider, String) -> Void = { _, _ in }
     var openDataFolder: () -> Void = {}
     var toggleLaunchAtLogin: () -> Void = {}
     var isLaunchAtLogin: () -> Bool = { false }
@@ -37,7 +38,7 @@ struct PopoverView: View {
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 12) {
+            VStack(spacing: 11) {
                 header
                 if updater.availableVersion != nil || updater.isUpdating {
                     updateBanner
@@ -55,7 +56,11 @@ struct PopoverView: View {
                 CostCard(period: $period)
                 AwakeCard()
                 ForEach(Provider.allCases.filter { store.isConnected($0) }) { p in
-                    ProviderCard(provider: p, period: period, isExpanded: expanded.contains(p)) {
+                    ProviderCard(provider: p, period: period, isExpanded: expanded.contains(p), openAccounts: {
+                        if p == .claude {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { showCookieSetup = true }
+                        }
+                    }) {
                         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                             if expanded.contains(p) { expanded.remove(p) } else { expanded.insert(p) }
                         }
@@ -67,7 +72,7 @@ struct PopoverView: View {
             .background(GeometryReader { Color.clear.preference(key: HeightKey.self, value: $0.size.height) })
         }
         .onPreferenceChange(HeightKey.self) { contentHeight = $0 }
-        .frame(width: 392, height: min(contentHeight, (NSScreen.main?.visibleFrame.height ?? 800) - 40))
+        .frame(width: 396, height: min(contentHeight, (NSScreen.main?.visibleFrame.height ?? 800) - 40))
         .background(.regularMaterial)
     }
 
@@ -97,7 +102,7 @@ struct PopoverView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Actualiser maintenant (logs locaux, quotas Antigravity et extension)")
+            .help("Actualiser maintenant (logs locaux, quotas Antigravity, OAuth Claude et extension)")
             .disabled(store.isRefreshing)
             Menu {
                 Button("Actualiser") { actions.refresh() }
@@ -105,7 +110,7 @@ struct PopoverView: View {
                 Divider()
                 Button(actions.isLaunchAtLogin() ? "✓ Lancer au démarrage" : "Lancer au démarrage") { actions.toggleLaunchAtLogin() }
                 Button(actions.isNotificationsEnabled() ? "✓ Alertes de quota" : "Alertes de quota") { actions.toggleNotifications() }
-                Button(store.hasClaudeCookie ? "✓ Cookie Claude (quotas live)…" : "Cookie Claude (quotas live)…") {
+                Button(store.hasClaudeCookie ? "Comptes Claude (\(store.claudeAccounts.count))…" : "Ajouter un compte Claude…") {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { showCookieSetup.toggle() }
                 }
                 Button("Extension navigateur…") { actions.installExtension() }
@@ -163,8 +168,8 @@ struct PopoverView: View {
         HStack(spacing: 10) {
             ClaudeLogoView(size: 16).foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Quotas Claude en direct (sans extension)").font(.system(.caption, weight: .semibold))
-                Text("Colle une seule fois ton cookie claude.ai pour suivre 5h / 7j en continu. Gemini est déjà connecté via Antigravity.")
+                Text("Quotas Claude en direct").font(.system(.caption, weight: .semibold))
+                Text("Connecte un cookie claude.ai (ou garde Claude Code connecté). Gemini est lu via Antigravity.")
                     .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
@@ -183,7 +188,7 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Extension navigateur à recharger (v\(UsageStore.bundledExtensionVersion))")
                     .font(.system(.caption, weight: .semibold))
-                Text("Clique sur « Ouvrir » puis sur l'icône ↻ de LLM Helper Bridge pour activer le suivi Claude Code Web & Codex Web.")
+                Text("Clique sur « Ouvrir » puis sur ↻ de LLM Helper Bridge (chats web Gemini / ChatGPT / Claude).")
                     .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
@@ -196,7 +201,7 @@ struct PopoverView: View {
 
     private var footer: some View {
         HStack(spacing: 4) {
-            Text("Coûts = équivalent tarifs API. Chats web estimés (~3,5 car./token). \(PricingBook.sourceNote).")
+            Text("Équivalent tarifs API · Clic droit icône barre de menus = Capot fermé · \(PricingBook.sourceNote).")
                 .font(.system(size: 9.5)).foregroundStyle(.tertiary)
             Spacer()
         }
@@ -228,7 +233,7 @@ struct CostCard: View {
     }
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 13) {
             HStack(spacing: 5) {
                 Text(showTokens ? "Tokens consommés" : "Coût équivalent API")
                     .font(.system(.subheadline, weight: .semibold))
@@ -284,7 +289,7 @@ struct CostCard: View {
             }
             .padding(.horizontal, 16)
         }
-        .frame(width: 128, height: 128)
+        .frame(width: 124, height: 124)
         .contentShape(Circle())
         .onTapGesture {
             withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
@@ -391,20 +396,38 @@ struct LimitBar: View {
     let color: Color
     @State private var shown = false
 
+    private func pctText(_ pct: Double) -> String {
+        if pct > 0 && pct < 10 && abs(pct - pct.rounded()) >= 0.05 {
+            return String(format: "%.1f %%", pct).replacingOccurrences(of: ".", with: ",")
+        }
+        return "\(Int(pct.rounded())) %"
+    }
+
     var body: some View {
-        let pct = window.effectivePercent()
+        let now = Date()
+        let pct = window.effectivePercent(now: now)
+        let pace = window.elapsedPercent(now: now)
         let tint: Color = pct >= 90 ? .red : (pct >= 75 ? .orange : color)
+        let fastPace = pace.map { pct > $0 + 18 && pct >= 25 } ?? false
+
         VStack(spacing: 4) {
-            HStack {
+            HStack(spacing: 5) {
                 Text(window.label).font(.system(size: 11.5, weight: .medium))
+                if fastPace {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(.orange)
+                        .help("Rythme rapide par rapport au temps écoulé dans la fenêtre")
+                }
                 Spacer()
                 if let r = window.resetsAt {
-                    Text(r < Date() ? "réinitialisé" : "reset dans \(Fmt.countdown(to: r))")
+                    Text(r < now ? "réinitialisé" : "reset \(Fmt.countdown(to: r, now: now))")
                         .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        .help(r < now ? "Fenêtre réinitialisée" : "Reset prévu à \(Fmt.resetClock(r, now: now))")
                 }
-                Text("\(Int(pct.rounded())) %")
+                Text(pctText(pct))
                     .font(.system(size: 11.5, weight: .bold, design: .rounded)).monospacedDigit()
-                    .frame(width: 40, alignment: .trailing)
+                    .frame(width: 44, alignment: .trailing)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -412,23 +435,37 @@ struct LimitBar: View {
                     Capsule()
                         .fill(LinearGradient(colors: [tint.opacity(0.75), tint], startPoint: .leading, endPoint: .trailing))
                         .frame(width: max(geo.size.width * (shown ? pct / 100 : 0), pct > 0 ? 6 : 0))
+                    if let pace, pace > 2 && pace < 98 {
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.32))
+                            .frame(width: 1.5, height: 10)
+                            .offset(x: geo.size.width * pace / 100 - 0.75)
+                    }
                 }
             }
             .frame(height: 7)
         }
-        .onAppear { withAnimation(.easeOut(duration: 0.6)) { shown = true } }
+        .onAppear { withAnimation(.easeOut(duration: 0.55)) { shown = true } }
     }
 }
 
 struct ProviderCard: View {
     @EnvironmentObject var store: UsageStore
+    @EnvironmentObject var actions: AppActions
     let provider: Provider
     let period: Period
     let isExpanded: Bool
+    var openAccounts: () -> Void = {}
     let toggle: () -> Void
+
+    @State private var showMonthlyChart = false
 
     private var ps: ProviderSummary { store.snapshot.summaries[period]?.providers[provider] ?? ProviderSummary() }
     private var limits: ProviderLimits? { store.limits[provider] }
+    private var extraAccounts: [AccountLimitsSnapshot] {
+        let all = store.accountLimits[provider] ?? []
+        return all
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -444,6 +481,13 @@ struct ProviderCard: View {
                                     .padding(.horizontal, 6).padding(.vertical, 1.5)
                                     .background(Capsule().fill(provider.color.opacity(0.18)))
                                     .foregroundStyle(provider.color)
+                            }
+                            if extraAccounts.count > 1 {
+                                Text("\(extraAccounts.count) comptes")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         Text("\(Fmt.tokens(ps.totals.all)) tokens")
@@ -469,9 +513,46 @@ struct ProviderCard: View {
     }
 
     @ViewBuilder private var limitsSection: some View {
-        if let l = limits, !l.windows.isEmpty {
+        if extraAccounts.count > 1 {
+            VStack(spacing: 10) {
+                ForEach(extraAccounts) { acc in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "person.circle").font(.system(size: 9.5)).foregroundStyle(.secondary)
+                            Text(acc.label).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary).lineLimit(1)
+                            if let pl = acc.limits.plan, !pl.isEmpty {
+                                Text(pl).font(.system(size: 8.5, weight: .bold)).foregroundStyle(provider.color)
+                            }
+                            Spacer()
+                            if !acc.isLocalAuto || extraAccounts.count > 1 {
+                                Button {
+                                    if provider == .claude && !acc.isLocalAuto {
+                                        actions.removeClaudeAccount(acc.id)
+                                    } else {
+                                        actions.removeAccountSnapshot(provider, acc.id)
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark").font(.system(size: 8.5)).foregroundStyle(.tertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Retirer ce compte")
+                            }
+                        }
+                        ForEach(acc.limits.windows) { w in
+                            LimitBar(window: w, color: provider.color)
+                        }
+                        if let c = acc.limits.credits {
+                            creditsRow(c)
+                        }
+                    }
+                }
+            }
+        } else if let l = limits, !l.windows.isEmpty {
             VStack(spacing: 8) {
                 ForEach(l.windows) { w in LimitBar(window: w, color: provider.color) }
+                if let c = l.credits {
+                    creditsRow(c)
+                }
                 if Date().timeIntervalSince(l.updated) > 300 {
                     HStack(spacing: 4) {
                         Image(systemName: "clock").font(.system(size: 9))
@@ -485,12 +566,22 @@ struct ProviderCard: View {
             HStack(spacing: 5) {
                 Image(systemName: "gauge.with.needle").font(.system(size: 10))
                 Text(provider == .claude || provider == .openai
-                     ? "Limites : connecte l'extension navigateur"
+                     ? "Limites : connecte un compte ou l'extension"
                      : "Limites non exposées par \(provider.shortName)")
                     .font(.system(size: 10.5))
             }
             .foregroundStyle(.tertiary)
         }
+    }
+
+    private func creditsRow(_ c: QuotaCreditInfo) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "sparkles").font(.system(size: 9)).foregroundStyle(provider.color)
+            Text(c.label).font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary)
+            Spacer()
+            Text(c.detail).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.secondary).monospacedDigit()
+        }
+        .padding(.top, 1)
     }
 
     @ViewBuilder private var calibrationNote: some View {
@@ -526,6 +617,32 @@ struct ProviderCard: View {
         VStack(alignment: .leading, spacing: 12) {
             Divider().opacity(0.5)
 
+            // Répartition hebdomadaire Claude (Code / Chats / Cowork…)
+            if let bd = limits?.breakdown, !bd.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Répartition semaine (quota)")
+                        .font(.system(size: 9.5, weight: .medium)).foregroundStyle(.tertiary)
+                    GeometryReader { geo in
+                        let tot = max(bd.reduce(0) { $0 + $1.percent }, 1)
+                        HStack(spacing: 2) {
+                            ForEach(Array(bd.enumerated()), id: \.element.id) { idx, row in
+                                Capsule()
+                                    .fill(provider.color.opacity(idx == 0 ? 1.0 : (idx == 1 ? 0.52 : 0.25)))
+                                    .frame(width: max(geo.size.width * row.percent / tot, 4))
+                            }
+                        }
+                    }
+                    .frame(height: 5)
+                    HStack(spacing: 10) {
+                        ForEach(bd.prefix(3)) { row in
+                            Text("\(row.label) \(Int(row.percent.rounded())) %")
+                                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+
             // Tokens
             Grid(horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
@@ -538,17 +655,17 @@ struct ProviderCard: View {
                 }
             }
 
-            // CLI vs web vs distant (déduit du quota %)
+            // Source breakdown (clear label for Antigravity vs Gemini Web chat)
             VStack(spacing: 5) {
                 HStack(spacing: 8) {
-                    Label("Local \(Fmt.cost(ps.cliCost))", systemImage: "terminal")
+                    Label(provider == .gemini ? "Antigravity / CLI \(Fmt.cost(ps.cliCost))" : "Local \(Fmt.cost(ps.cliCost))", systemImage: "terminal")
                     Spacer()
                     if ps.webCost > 0 || ps.remoteCost == 0 {
-                        Label("Web ~\(Fmt.cost(ps.webCost))", systemImage: "globe")
+                        Label(provider == .gemini ? "Web chat ~\(Fmt.cost(ps.webCost))" : "Web ~\(Fmt.cost(ps.webCost))", systemImage: "globe")
                     }
                     if ps.remoteCost > 0 {
                         Label("En ligne ~\(Fmt.cost(ps.remoteCost))", systemImage: "cloud")
-                            .help("Usage distant (ex. Claude Code Web, mobile) déduit de l'évolution de ton quota %.")
+                            .help("Sessions Claude Code Web / usage distant.")
                     }
                 }
                 .font(.system(size: 10.5)).foregroundStyle(.secondary)
@@ -570,7 +687,11 @@ struct ProviderCard: View {
                     }
                 }
                 .frame(height: 5)
-                if provider == .claude || provider == .gemini || provider == .openai { calibrationNote }
+                if provider == .claude || provider == .openai { calibrationNote }
+                if provider == .gemini {
+                    Text("Gemini web (gemini.google.com) est séparé d'Antigravity et estimé via l'extension Chrome.")
+                        .font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
             }
 
             // Modèles
@@ -588,14 +709,63 @@ struct ProviderCard: View {
                 }
             }
 
-            // 14 derniers jours (avec survol $ + tokens par jour)
-            if let days = store.snapshot.daily[provider]?.suffix(14), days.contains(where: { $0.cost > 0 }) {
-                DailyBarChart(days: Array(days), color: provider.color)
-            }
+            // Graphique adaptatif : Aujourd'hui (24h), Hier (24h), 7 jours, 30 jours, ou Par mois
+            let chartData = buildChartData()
+            UsageBarChart(
+                title: chartData.title,
+                buckets: chartData.buckets,
+                color: provider.color,
+                showMonthly: $showMonthlyChart
+            )
 
-            if let last = ps.last {
-                Text("Dernière activité \(Fmt.ago(last))").font(.system(size: 10)).foregroundStyle(.tertiary)
+            HStack {
+                if let last = ps.last {
+                    Text("Dernière activité \(Fmt.ago(last))").font(.system(size: 10)).foregroundStyle(.tertiary)
+                }
+                Spacer()
+                if provider == .claude {
+                    Button {
+                        openAccounts()
+                    } label: {
+                        Label("Gérer les comptes", systemImage: "person.badge.plus")
+                            .font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
             }
+        }
+    }
+
+    private static let shortDayFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.dateFormat = "d MMM"
+        return f
+    }()
+
+    private func buildChartData() -> (title: String, buckets: [ChartBucket]) {
+        if showMonthlyChart {
+            let months = store.snapshot.monthly[provider] ?? []
+            return ("12 derniers mois", months)
+        }
+        switch period {
+        case .today:
+            return ("Aujourd'hui (24 h)", store.snapshot.hourlyToday[provider] ?? [])
+        case .yesterday:
+            return ("Hier (24 h)", store.snapshot.hourlyYesterday[provider] ?? [])
+        case .week:
+            let days = (store.snapshot.daily[provider] ?? []).suffix(7)
+            let buckets = days.enumerated().map { idx, d in
+                ChartBucket(id: "w\(idx)", label: Self.shortDayFmt.string(from: d.day), cost: d.cost, tokens: d.tokens)
+            }
+            return ("7 derniers jours", buckets)
+        case .month:
+            let days = store.snapshot.daily[provider] ?? []
+            let buckets = days.enumerated().map { idx, d in
+                ChartBucket(id: "d\(idx)", label: Self.shortDayFmt.string(from: d.day), cost: d.cost, tokens: d.tokens)
+            }
+            return ("30 derniers jours", buckets)
         }
     }
 
@@ -608,287 +778,219 @@ struct ProviderCard: View {
     }
 }
 
-struct DailyBarChart: View {
-    let days: [DayCost]
+struct UsageBarChart: View {
+    let title: String
+    let buckets: [ChartBucket]
     let color: Color
+    @Binding var showMonthly: Bool
     @State private var hoveredIndex: Int?
 
-    private static let dayFmt: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "fr_FR")
-        f.dateFormat = "d MMM"
-        return f
-    }()
-
     var body: some View {
-        let maxCost = max(days.map(\.cost).max() ?? 0, 0.0001)
+        let maxCost = max(buckets.map(\.cost).max() ?? 0, 0.0001)
+        let hasData = buckets.contains { $0.cost > 0 }
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                if let i = hoveredIndex, days.indices.contains(i) {
-                    let d = days[i]
-                    Text(Self.dayFmt.string(from: d.day))
+                if let i = hoveredIndex, buckets.indices.contains(i) {
+                    let b = buckets[i]
+                    Text(b.label)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.primary)
                     Spacer()
-                    Text(Fmt.cost(d.cost))
+                    Text(Fmt.cost(b.cost))
                         .font(.system(size: 10.5, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(color)
-                    Text("· \(Fmt.tokens(d.tokens)) tok.")
+                    Text("· \(Fmt.tokens(b.tokens)) tok.")
                         .font(.system(size: 10))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("14 derniers jours")
+                    Text(title)
                         .font(.system(size: 9.5))
                         .foregroundStyle(.tertiary)
                     Spacer()
-                }
-            }
-            .frame(height: 14)
-
-            GeometryReader { geo in
-                let count = max(days.count, 1)
-                let spacing: CGFloat = 3
-                let barW = max((geo.size.width - spacing * CGFloat(count - 1)) / CGFloat(count), 4)
-                HStack(alignment: .bottom, spacing: spacing) {
-                    ForEach(Array(days.enumerated()), id: \.element.id) { idx, d in
-                        let ratio = d.cost / maxCost
-                        let h = d.cost > 0 ? max(geo.size.height * ratio, 4) : 2
-                        let isHovered = hoveredIndex == idx
-                        let dim = hoveredIndex != nil && !isHovered
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(d.cost > 0 ? AnyShapeStyle(color.gradient) : AnyShapeStyle(Color.primary.opacity(0.08)))
-                            .opacity(dim ? 0.35 : 1.0)
-                            .frame(width: barW, height: h)
-                            .frame(maxHeight: .infinity, alignment: .bottom)
-                    }
-                }
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let loc):
-                        let idx = Int(loc.x / (geo.size.width / CGFloat(count)))
-                        hoveredIndex = min(max(idx, 0), count - 1)
-                    case .ended:
-                        hoveredIndex = nil
-                    }
-                }
-            }
-            .frame(height: 46)
-        }
-    }
-}
-
-// MARK: - Carte éveil
-
-struct AwakeCard: View {
-    @EnvironmentObject var awake: AwakeManager
-    @AppStorage("awake.selectedMode") private var selectedRaw = AwakeMode.caffeine.rawValue
-    @AppStorage("awake.customMinutes") private var customMinutes = 90
-    @State private var isExpanded = false
-    @State private var showCustom = false
-
-    private var selected: AwakeMode { AwakeMode(rawValue: selectedRaw) ?? .caffeine }
-
-    private let presets: [(String, TimeInterval?)] = [
-        ("15 min", 900), ("30 min", 1800), ("1 h", 3600), ("2 h", 7200), ("4 h", 14400), ("8 h", 28800), ("∞", nil),
-    ]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: isExpanded ? 12 : 8) {
-            Button {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Label("Éveil", systemImage: "moon.zzz.fill")
-                        .font(.system(.subheadline, weight: .semibold))
-                    Spacer()
-                    if awake.isActive && !isExpanded {
-                        compactActivePill
-                    } else {
-                        statusPill
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if isExpanded {
-                Group {
-                    if awake.isActive { activeView } else { pickerView }
-                }
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            if awake.externalLidActive {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text("Veille désactivée hors de l'app (SleepDisabled 1)").font(.system(size: 11))
-                    Spacer()
-                    Button("Réactiver la veille") { awake.disableExternalLid() }.controlSize(.small)
-                }
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.orange.opacity(0.12)))
-            }
-            if let err = awake.errorMessage {
-                Text(err).font(.system(size: 10.5)).foregroundStyle(.red)
-            }
-        }
-        .padding(isExpanded ? 14 : 11)
-        .background(Card())
-    }
-
-    private var compactActivePill: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            HStack(spacing: 5) {
-                Circle().fill(Color.green).frame(width: 6, height: 6)
-                if let end = awake.endDate {
-                    Text("\(awake.mode?.title ?? "") · \(Fmt.clock(Int(end.timeIntervalSince(ctx.date))))")
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                } else {
-                    Text("\(awake.mode?.title ?? "") · ∞")
-                        .font(.system(size: 10.5, weight: .semibold))
-                }
-            }
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Capsule().fill(Color.green.opacity(0.16)))
-        }
-    }
-
-    private var statusPill: some View {
-        let active = awake.isActive
-        return HStack(spacing: 4) {
-            Circle().fill(active ? Color.green : Color.secondary.opacity(0.5)).frame(width: 6, height: 6)
-            Text(active ? (awake.mode?.title ?? "") : "Veille normale").font(.system(size: 10.5, weight: .medium))
-        }
-        .padding(.horizontal, 8).padding(.vertical, 3)
-        .background(Capsule().fill(Color.primary.opacity(0.07)))
-    }
-
-    // Sélection du mode + durée : 2 clics.
-    private var pickerView: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                modeButton(.caffeine, subtitle: "Mac éveillé, écran ouvert")
-                modeButton(.lid, subtitle: "Même capot fermé")
-            }
-
-            if selected == .lid && !awake.lidHelperReady {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.shield").foregroundStyle(.secondary)
-                    Text("Configuration unique (mot de passe macOS) pour activer sans sudo.")
-                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button("Configurer") { awake.installLidHelper() }.controlSize(.small).buttonStyle(.borderedProminent)
-                }
-            } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-                    ForEach(presets, id: \.0) { p in
-                        Button { awake.start(selected, duration: p.1) } label: {
-                            Text(p.0).font(.system(size: 12, weight: .semibold, design: .rounded))
-                                .frame(maxWidth: .infinity).padding(.vertical, 7)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.07)))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Button { showCustom.toggle() } label: {
-                        Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .semibold))
-                            .frame(maxWidth: .infinity).padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.07)))
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { showMonthly.toggle() }
+                    } label: {
+                        Text(showMonthly ? "Période" : "Par mois")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.primary.opacity(showMonthly ? 0.16 : 0.07)))
+                            .foregroundStyle(showMonthly ? .primary : .secondary)
                     }
                     .buttonStyle(.plain)
                 }
-                if showCustom {
-                    HStack(spacing: 8) {
-                        Text("Durée").font(.system(size: 11)).foregroundStyle(.secondary)
-                        TextField("min", value: $customMinutes, format: .number)
-                            .textFieldStyle(.roundedBorder).frame(width: 64)
-                        Text("minutes").font(.system(size: 11)).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Démarrer") { awake.start(selected, duration: TimeInterval(max(customMinutes, 1) * 60)) }
-                            .controlSize(.small).buttonStyle(.borderedProminent)
-                    }
-                    .transition(.opacity)
-                }
-                if selected == .caffeine {
-                    Toggle("Garder aussi l'écran allumé", isOn: $awake.keepDisplayOn)
-                        .toggleStyle(.checkbox).font(.system(size: 11)).foregroundStyle(.secondary)
-                }
             }
-        }
-        .animation(.easeInOut(duration: 0.2), value: showCustom)
-    }
+            .frame(height: 16)
 
-    private func modeButton(_ mode: AwakeMode, subtitle: String) -> some View {
-        let on = selected == mode
-        return Button { selectedRaw = mode.rawValue } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                Image(systemName: mode.icon).font(.system(size: 15, weight: .semibold))
-                Text(mode.title).font(.system(size: 12.5, weight: .semibold))
-                Text(subtitle).font(.system(size: 9.5)).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 11).fill(on ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05)))
-            .overlay(RoundedRectangle(cornerRadius: 11).stroke(on ? Color.accentColor.opacity(0.7) : .clear, lineWidth: 1.2))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var activeView: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let now = ctx.date
-            VStack(spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        if let end = awake.endDate {
-                            Text(Fmt.clock(Int(end.timeIntervalSince(now))))
-                                .font(.system(size: 30, weight: .bold, design: .rounded)).monospacedDigit()
-                            Text("restant · fin à \(end.formatted(date: .omitted, time: .shortened))")
-                                .font(.system(size: 11)).foregroundStyle(.secondary)
-                        } else {
-                            Text("∞").font(.system(size: 34, weight: .bold, design: .rounded))
-                            Text("jusqu'à arrêt manuel").font(.system(size: 11)).foregroundStyle(.secondary)
+            if !hasData {
+                HStack {
+                    Spacer()
+                    Text("Aucune dépense sur cette période").font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                    Spacer()
+                }
+                .frame(height: 44)
+            } else {
+                GeometryReader { geo in
+                    let count = max(buckets.count, 1)
+                    let spacing: CGFloat = count > 20 ? 2 : 3
+                    let barW = max((geo.size.width - spacing * CGFloat(count - 1)) / CGFloat(count), 3)
+                    HStack(alignment: .bottom, spacing: spacing) {
+                        ForEach(Array(buckets.enumerated()), id: \.element.id) { idx, b in
+                            let ratio = b.cost / maxCost
+                            let h = b.cost > 0 ? max(geo.size.height * ratio, 4) : 2
+                            let isHovered = hoveredIndex == idx
+                            let dim = hoveredIndex != nil && !isHovered
+                            RoundedRectangle(cornerRadius: count > 20 ? 1.5 : 2.5, style: .continuous)
+                                .fill(b.cost > 0 ? AnyShapeStyle(color.gradient) : AnyShapeStyle(Color.primary.opacity(0.08)))
+                                .opacity(dim ? 0.32 : 1.0)
+                                .frame(width: barW, height: h)
+                                .frame(maxHeight: .infinity, alignment: .bottom)
                         }
                     }
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let loc):
+                            let idx = Int(loc.x / (geo.size.width / CGFloat(count)))
+                            hoveredIndex = min(max(idx, 0), count - 1)
+                        case .ended:
+                            hoveredIndex = nil
+                        }
+                    }
+                }
+                .frame(height: 46)
+            }
+        }
+    }
+}
+
+// MARK: - Carte Capot fermé (ultra-compacte, 1 seule ligne)
+
+struct AwakeCard: View {
+    @EnvironmentObject var awake: AwakeManager
+    @AppStorage("awake.customMinutes") private var customMinutes = 90
+    @State private var showCustomPopover = false
+
+    private let presets: [(String, TimeInterval?)] = [
+        ("30m", 1800), ("1h", 3600), ("2h", 7200), ("∞", nil),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if awake.isActive {
+                activeRow
+            } else {
+                compactRow
+            }
+
+            if awake.externalLidActive {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.system(size: 10))
+                    Text("SleepDisabled 1 actif hors de l'app").font(.system(size: 10))
                     Spacer()
-                    Image(systemName: awake.mode?.icon ?? "cup.and.saucer.fill")
-                        .font(.system(size: 26)).foregroundStyle(Color.accentColor.gradient)
+                    Button("Réactiver") { awake.disableExternalLid() }.controlSize(.mini)
+                }
+                .padding(.top, 2)
+            }
+            if let err = awake.errorMessage {
+                Text(err).font(.system(size: 10)).foregroundStyle(.red)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Card())
+    }
+
+    private var compactRow: some View {
+        HStack(spacing: 6) {
+            Label("Capot fermé", systemImage: "laptopcomputer")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 4)
+            if !awake.lidHelperReady {
+                Button("Configurer") { awake.installLidHelper() }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+            } else {
+                ForEach(presets, id: \.0) { p in
+                    Button { awake.start(duration: p.1) } label: {
+                        Text(p.0)
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button { showCustomPopover.toggle() } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+                .help("Durée personnalisée")
+                .popover(isPresented: $showCustomPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Durée personnalisée").font(.system(.caption, weight: .semibold))
+                        HStack(spacing: 6) {
+                            TextField("min", value: $customMinutes, format: .number)
+                                .textFieldStyle(.roundedBorder).frame(width: 58)
+                            Text("min").font(.caption).foregroundStyle(.secondary)
+                            Button("OK") {
+                                showCustomPopover = false
+                                awake.start(duration: TimeInterval(max(customMinutes, 1) * 60))
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(10)
+                }
+            }
+        }
+    }
+
+    private var activeRow: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            VStack(spacing: 5) {
+                HStack(spacing: 8) {
+                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                    Image(systemName: "laptopcomputer").font(.system(size: 12, weight: .semibold))
+                    if let end = awake.endDate {
+                        Text(Fmt.clock(Int(end.timeIntervalSince(ctx.date))))
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded)).monospacedDigit()
+                    } else {
+                        Text("∞").font(.system(size: 15, weight: .bold, design: .rounded))
+                    }
+                    Spacer()
+                    if awake.endDate != nil {
+                        Button("+30m") { awake.extend(by: 1800) }
+                            .controlSize(.small).buttonStyle(.bordered)
+                    }
+                    Button("Arrêter", role: .destructive) { awake.stop() }
+                        .controlSize(.small).buttonStyle(.borderedProminent).tint(.red)
                 }
                 if let start = awake.startDate, let end = awake.endDate {
                     let total = max(end.timeIntervalSince(start), 1)
-                    ProgressView(value: min(max(now.timeIntervalSince(start) / total, 0), 1))
-                        .tint(.accentColor)
-                }
-                HStack(spacing: 8) {
-                    if awake.endDate != nil {
-                        Button("+30 min") { awake.extend(by: 1800) }.controlSize(.regular)
-                        Button("+1 h") { awake.extend(by: 3600) }.controlSize(.regular)
-                    }
-                    Spacer()
-                    Button(role: .destructive) { awake.stop() } label: { Text("Arrêter").frame(minWidth: 60) }
-                        .buttonStyle(.borderedProminent).tint(.red).controlSize(.regular)
+                    ProgressView(value: min(max(ctx.date.timeIntervalSince(start) / total, 0), 1))
+                        .tint(.green)
+                        .controlSize(.small)
                 }
             }
         }
     }
 }
 
-// MARK: - Configuration Cookie Claude
+// MARK: - Comptes Claude (multi-comptes par cookies)
 
 struct ClaudeCookieSetupCard: View {
     @EnvironmentObject var store: UsageStore
     @EnvironmentObject var actions: AppActions
     @Binding var isPresented: Bool
+    @State private var labelInput: String = ""
     @State private var cookieInput: String = ""
     @State private var isTesting = false
     @State private var feedback: (text: String, isError: Bool)?
@@ -897,7 +999,7 @@ struct ClaudeCookieSetupCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 ClaudeLogoView(size: 14).foregroundStyle(Provider.claude.color)
-                Text("Quotas Claude en direct (Cookie)")
+                Text("Comptes Claude (cookies)")
                     .font(.system(.caption, weight: .semibold))
                 Spacer()
                 Button {
@@ -908,29 +1010,38 @@ struct ClaudeCookieSetupCard: View {
                 .buttonStyle(.plain)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text("1. Ouvre la page Usage sur claude.ai")
-                Text("2. Ouvre DevTools (⌥⌘I) → onglet Réseau (Network)")
-                Text("3. Rafraîchis la page et clique sur la requête « usage »")
-                Text("4. Copie la valeur de l'en-tête « Cookie » (ou sessionKey=…) et colle-la ci-dessous")
+            if !store.claudeAccounts.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(store.claudeAccounts) { acc in
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.circle.fill").font(.system(size: 11)).foregroundStyle(Provider.claude.color)
+                            Text(acc.label).font(.caption).lineLimit(1)
+                            Spacer()
+                            Button("Supprimer", role: .destructive) {
+                                actions.removeClaudeAccount(acc.id)
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                Divider().opacity(0.4)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Ajoute un compte Claude (ex. Perso, Travail) via le Cookie ou sessionKey de claude.ai/settings/usage.")
+                Text("Gemini : multi-comptes auto via Antigravity (garde l'historique quand tu changes de compte).")
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
-            Button {
-                if let url = URL(string: "https://claude.ai/settings/usage") {
-                    NSWorkspace.shared.open(url)
-                }
-            } label: {
-                Label("Ouvrir claude.ai/settings/usage", systemImage: "arrow.up.right.square")
-                    .font(.caption2.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
             HStack(spacing: 6) {
-                SecureField("Colle ici ton Cookie ou sessionKey=sk-ant-…", text: $cookieInput)
+                TextField("Nom (ex. Perso)", text: $labelInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .frame(width: 110)
+                SecureField("Cookie / sessionKey=sk-ant-…", text: $cookieInput)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
                 Button("Coller") {
@@ -953,51 +1064,40 @@ struct ClaudeCookieSetupCard: View {
 
             HStack(spacing: 8) {
                 Button {
+                    if let url = URL(string: "https://claude.ai/settings/usage") { NSWorkspace.shared.open(url) }
+                } label: {
+                    Label("claude.ai", systemImage: "arrow.up.right.square").font(.caption2)
+                }
+                .controlSize(.small).buttonStyle(.bordered)
+
+                Spacer()
+
+                Button {
+                    let lbl = labelInput
                     let raw = cookieInput
                     isTesting = true
                     feedback = nil
                     Task {
-                        let res = await actions.saveClaudeCookie(raw)
+                        let res = await actions.saveClaudeAccount(lbl, raw)
                         await MainActor.run {
                             isTesting = false
                             switch res {
                             case .success(let l):
                                 let summary = l.windows.prefix(2).map { "\($0.label): \(Int($0.effectivePercent().rounded()))%" }.joined(separator: " · ")
-                                feedback = ("Connecté ! \(summary)", false)
+                                feedback = ("Ajouté ! \(summary)", false)
+                                labelInput = ""
                                 cookieInput = ""
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                                    withAnimation { isPresented = false }
-                                }
                             case .failure(let err):
                                 feedback = (err.localizedDescription, true)
                             }
                         }
                     }
                 } label: {
-                    if isTesting {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Enregistrer & tester")
-                    }
+                    if isTesting { ProgressView().controlSize(.small) } else { Text("Ajouter & tester") }
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
                 .disabled(cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
-
-                if store.hasClaudeCookie {
-                    Button("Effacer", role: .destructive) {
-                        actions.clearClaudeCookie()
-                        cookieInput = ""
-                        feedback = ("Cookie supprimé.", false)
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-                }
-
-                Spacer()
-                Text("Gemini : auto via Antigravity ✓")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(11)
@@ -1009,7 +1109,7 @@ struct ClaudeCookieSetupCard: View {
     }
 }
 
-// MARK: - Étiquette de la barre de menus
+// MARK: - Étiquette de la barre de menus (sans tasse)
 
 struct MenuBadge: Identifiable {
     let id: String
@@ -1021,6 +1121,7 @@ struct MenuBadge: Identifiable {
 struct MenuBarLabel: View {
     let badges: [MenuBadge]
     var cost: String? = nil
+    var lidActive: Bool = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1051,6 +1152,10 @@ struct MenuBarLabel: View {
                         .padding(.horizontal, -2)
                 }
                 Text(cost).font(.system(size: 13, weight: .heavy, design: .rounded)).lineLimit(1).fixedSize()
+            }
+            if lidActive {
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 11.5, weight: .bold))
             }
         }
         .fixedSize()
